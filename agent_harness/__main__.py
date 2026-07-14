@@ -4,11 +4,13 @@ import sys
 
 from .config import load_config
 from .loop import run_turn
+from .permissions import register as register_permissions
 from .tools import builtin  # noqa: F401  -- import side-effect: registers tools
 
 
 def main():
     ctx = load_config()
+    register_permissions()
     messages: list = []
     turn_count = 0
 

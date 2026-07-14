@@ -108,17 +108,6 @@ def edit_file(path: str, old_string: str, new_string: str, session_context=None)
     return f"Edited {path}: replaced {len(old_string)} chars with {len(new_string)} chars"
 
 
-# --- bash hard blacklist ---
-_BLACKLIST_PATTERNS: list[tuple[re.Pattern, str]] = [
-    (re.compile(r"rm\s+-rf?\s+/(\s|$)"), "rm -rf /"),
-    (re.compile(r"rm\s+-rf?\s+~"), "rm -rf ~"),
-    (re.compile(r":\s*\(\)\s*\{.*\}"), "fork bomb"),
-    (re.compile(r"DROP\s+DATABASE", re.IGNORECASE), "DROP DATABASE"),
-    (re.compile(r"DROP\s+TABLE", re.IGNORECASE), "DROP TABLE"),
-    (re.compile(r"rd\s+/s\s+/q", re.IGNORECASE), "rd /s /q"),
-    (re.compile(r"del\s+/f\s+/s\s+/q", re.IGNORECASE), "del /f /s /q"),
-]
-
 _TRUNCATE_LIMIT = 10000
 
 
@@ -127,12 +116,8 @@ def bash(command: str, timeout: int = 120, session_context=None) -> str:
     """Execute a shell command. cwd is locked to workspace_root.
 
     Kills after timeout seconds. stdout+stderr combined; truncated to
-    10000 chars (head+tail) if exceeded. Dangerous commands are blocked.
+    10000 chars (head+tail) if exceeded.
     """
-    for regex, desc in _BLACKLIST_PATTERNS:
-        if regex.search(command):
-            raise PermissionError(f"Blocked by hard blacklist: {desc}")
-
     try:
         proc = subprocess.run(
             command,

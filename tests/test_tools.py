@@ -178,20 +178,6 @@ def test_bash_output_truncation(tmp_path):
     assert "[truncated]" in result
 
 
-@pytest.mark.parametrize("cmd", [
-    "rm -rf /",
-    "rm -rf ~",
-    "DROP TABLE users;",
-    "DROP DATABASE mydb;",
-    "rd /s /q C:\\stuff",
-    "del /f /s /q *.txt",
-    ":(){ :|:& };:",
-])
-def test_bash_blacklist(tmp_path, cmd):
-    with pytest.raises(PermissionError, match="blacklist"):
-        builtin.bash(command=cmd, timeout=5, session_context=_ctx(tmp_path))
-
-
 def test_bash_cwd_locked(tmp_path):
     result = builtin.bash(command="cd", timeout=10, session_context=_ctx(tmp_path))
     # `cd` with no args on Windows prints current directory
