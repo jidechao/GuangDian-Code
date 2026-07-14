@@ -1,0 +1,740 @@
+Agent = 模型 + Harness：从Claude Code拆出20个关卡，讲透工业级智能体底座怎么搭
+Agent = 模型 + Harness：从Claude Code拆出20个关卡，讲透工业级智能体底座怎么搭
+智能体AI
+智能体AI
+多模态智能体
+2026年7月11日 17:51
+在小说阅读器读本章
+去阅读
+在小说阅读器中沉浸阅读
+最近研究了不少Agent框架的源码，包括Claude Code的部分实现细节，越看越觉得一个事：大部分团队对“做Agent”的理解，还停留在“写个prompt+调几个工具”的阶段。但更有意思的是，如果你真的动手搭一个能跑的Agent，你会发现这20个机制不是“功能清单”，而是一条问题链——解决了第一个问题，马上暴露出第二个问题，解决第二个问题的方式又埋下了第三个问题的种子。整个过程更像是在打地基的时候不断发现新的地质问题，而不是按图纸往墙上钻孔。这篇文章我不想再用“关卡1、关卡2……”这种闯关清单式写法，而是换一种更贴近真实开发的讲法：一个问题是怎么冒出来的，我们怎么解决它，解决之后又带来了什么新的麻烦。每遇到一个问题，我都会给出对应的代码实现，同时拿 Claude Code 在同一类问题上的处理方式做对照，看看成熟的智能体工具到底是怎么设计底座、怎么一步步升级打怪的。如果你能把这条链路吃透，就不会再停留在“概念都懂，动手就废”的阶段，而是能真正看懂、做出、改进一个智能体系统的 AI 工程实践者。
+先抛一个公式，后面所有内容都是在展开它：Agent = 模型 + Harness。模型负责“想”，Harness负责“做”。这篇文章讲的，就是Harness那部分到底是怎么一步步从一个简单循环，长成一套完整工程体系的。︱起点：一个能跑的循环，以及它马上暴露的问题任何Agent的起点都是这样一段代码：messages = [{"role": "user", "content": user_input}]
+while True:
+response = client.messages.create(
+model=MODEL, system=SYSTEM_PROMPT,
+messages=messages, tools=TOOLS,
+)
+messages.append({"role": "assistant", "content": response.content})
+if response.stop_reason != "tool_use":
+break
+tool_results = []
+for block in response.content:
+if block.type == "tool_use":
+result = execute_tool(block.name, block.input)
+tool_results.append({
+"type": "tool_result", "tool_use_id": block.id, "content": result,
+})
+messages.append({"role": "user", "content": tool_results})模型决定要不要调用工具，代码负责执行并把结果喂回去。这就是Agent的全部——理论上。但跑起来你会马上遇到第一个问题：stop_reason不是绝对可信的。我见过模型在stop_reason == "end_turn"的情况下，内容里还残留着“接下来我应该调用xxx工具”这句话，但因为没有正确生成tool_use block，循环就直接结束了——任务看起来“完成”了，实际上是模型说了一半话被截断。第二个问题更隐蔽：如果某个工具每次返回的内容都差不多（比如反复执行一个无效命令，每次都报同样的错），模型很容易陷入“再试一次”的死循环。这个问题不是模型的问题，是工具结果本身没有给模型任何“换个思路”的信号。应对第二个问题的办法很简单——在execute_tool这一层加一个去重检测：recent_calls = []
+def execute_tool_with_dedup_check(tool_name, input_params):
+call_signature = (tool_name, json.dumps(input_params, sort_keys=True))
+recent_calls.append(call_signature)
+if len(recent_calls) > 3:
+recent_calls.pop(0)
+result = execute_tool(tool_name, input_params)
+if recent_calls.count(call_signature) >= 3:
+result += "\n\n[提示：你已经用相同参数调用过这个工具3次了，请换一个思路]"
+return resultClaude Code怎么做的：它在循环外面包了一层“会话状态机”——区分“等待用户输入”、“执行工具中”、“压缩上下文中”等状态。这个状态机解决的核心问题是：当循环被外部信号中断时（比如用户按Ctrl+C），系统知道当前处于哪个状态，从而知道该怎么安全恢复。如果没有这层状态感知，中断后的消息历史往往是“半生不熟”的——工具调用了但结果没回填。到这里，第一个问题（循环本身的鲁棒性）算是初步解决了。但紧接着第二个问题就冒出来了：循环里只有一个bash工具，Agent几乎什么都做不了。︱工具多了之后，问题从“能不能用”变成“会不会乱”给Agent加工具的代码很直白：TOOL_HANDLERS = {
+"read_file": read_file_handler,
+"write_file": write_file_handler,
+"run_query": run_query_handler,
+"call_plc_api": call_plc_handler,
+}
+def execute_tool(name, input_params):
+handler = TOOL_HANDLERS.get(name)
+if handler isNone:
+returnf"错误：未知工具 {name}"
+try:
+return handler(**input_params)
+except Exception as e:
+return f"工具执行出错：{str(e)}"工具一多，第一个新问题马上出现：有些工具有“特殊需求”——比如执行完之后需要触发一次额外的状态更新。这时候很容易在循环里加一行if tool_name == "special_tool": do_extra_thing()。一旦开了这个口子，几个月后循环本身就变成了一堆if-else的大杂烫，新增一个工具不再是“纯增量”操作了。第二个新问题是并发：模型有时候会在一次response里同时请求多个工具调用（比如同时读三个文件）。全部串行执行慢，全部并发执行又怕资源竞争。解决思路是按“是否有副作用”分类：READONLY_TOOLS = {"read_file", "search", "run_query", "get_status"}
+def execute_tool_calls(tool_use_blocks):
+readonly_calls = [b for b in tool_use_blocks if b.name in READONLY_TOOLS]
+other_calls = [b for b in tool_use_blocks if b.name notin READONLY_TOOLS]
+results = {}
+if readonly_calls:
+with ThreadPoolExecutor() as executor:
+futures = {executor.submit(execute_tool, b.name, b.input): b.id
+for b in readonly_calls}
+for future in futures:
+results[futures[future]] = future.result()
+for b in other_calls:  # 有副作用的工具串行执行
+results[b.id] = execute_tool(b.name, b.input)
+return results只读工具并发，有副作用的工具串行——代码复杂度和出bug概率不成正比，这是个划算的折中。第三个新问题，也是工业场景里我认为最容易被忽视的：工具一多，模型经常选错工具。比如该用“精确读取文件”却用了“全局搜索”。这看起来是个代码层面的问题，但实际上是个prompt engineering问题——工具的description写得不够精确。Claude Code怎么做的：它的工具描述里有个不算显眼但很关键的设计——明确写出“什么时候不应该用这个工具”。比如搜索类工具的描述里会说“如果你已经知道确切的文件路径，不要用这个工具，直接用读取工具”。这背后的逻辑是：工具调用的正确率，很大程度上取决于描述的质量，而不是handler代码写得多严谨。︱工具能“做事”了，但谁来保证它不“做坏事”工具系统搭起来之后，Agent现在已经能读写文件、查数据库、调用外部API了。这立刻引出一个所有工业场景都绕不开的问题：模型本质上是在“猜”什么操作是安全的，而工业系统里一次误操作的代价可能是真金白银的损失。很多团队的“权限控制”是简单判断命令字符串里是否包含“rm”，这基本等于没有。更靠谱的做法是分三层：# 第一层：硬性黑名单，永不允许，不需要上下文
+HARD_DENY_PATTERNS = [
+r"rm\s+-rf\s+/",
+r"rm\s+-rf\s+~",
+r":\(\)\{.*\};:",
+r"DROP\s+DATABASE",
+r"DROP\s+TABLE",
+]
+def check_hard_deny(command):
+for pattern in HARD_DENY_PATTERNS:
+if re.search(pattern, command, re.IGNORECASE):
+returnTrue, f"命令匹配禁止规则：{pattern}"
+returnFalse, None
+# 第二层：基于上下文的规则，需要知道当前环境状态
+class PermissionRule:
+def __init__(self, tool_name, condition_fn, action):
+self.tool_name = tool_name
+self.condition_fn = condition_fn
+self.action = action  # "allow" | "deny" | "ask"
+CONTEXT_RULES = [
+PermissionRule(
+tool_name="write_file",
+condition_fn=lambda input, ctx: input["path"].startswith("/etc/"),
+action="deny",
+),
+PermissionRule(
+tool_name="write_file",
+condition_fn=lambda input, ctx: not input["path"].startswith(ctx["workspace_root"]),
+action="ask",
+),
+PermissionRule(
+tool_name="run_query",
+condition_fn=lambda input, ctx: "UPDATE"in input["sql"].upper() or"DELETE"in input["sql"].upper(),
+action="ask",
+),
+]
+def check_context_rules(tool_name, input_params, context):
+for rule in CONTEXT_RULES:
+if rule.tool_name == tool_name and rule.condition_fn(input_params, context):
+return rule.action
+return"allow"
+def check_permission(tool_name, input_params, context):
+if tool_name in {"run_bash", "write_file", "delete_file"}:
+denied, reason = check_hard_deny(str(input_params))
+if denied:
+return"deny", reason
+return check_context_rules(tool_name, input_params, context), None这一层引出了新问题：action == "ask"这一步，在真正的工业系统里不能是简单的input()。如果Agent是后台跑的服务，这里需要一个完整的“审批工作流”——把请求写入队列，通过IM机器人通知相关人员，Agent这边的循环要能“挂起”等待审批结果，而不是死等。这意味着关卡1里那个简单的while True，在加入审批环节之后，需要支持“长时间挂起后恢复”——这个问题会一直拖到后面“任务系统”那一节才能彻底解决。还有一个细节问题：黑名单的正则不要写得太“聪明”。我见过有人写了一个号称能识别“任何形式的危险删除命令”的超级正则，结果既漏掉了rm -rf "$HOME"这种变体，又误杀了正常的rm -rf ./build。黑名单的原则是宁可漏一点边缘case，也不要因为正则太复杂产生误判——复杂判断交给第二层的上下文规则。Claude Code怎么做的：它的权限判断结果是可以被“记住”的——如果用户对某一类操作（比如“在当前项目目录下写文件”）批准过一次，后续同类操作会自动放行，不用每次都问。但这个“记住”有边界——粒度精确到“工具+路径模式”的组合，而且每次新会话开始时会重新询问。这是在审批成本和安全性之间找的动态平衡点：一上来全问，用户烦得想关掉Agent；一上来全不问，等于没有第三层。︱权限管住了“做什么”，但需求总在变——改循环还是不改循环？现在Agent已经能动手、知道边界了。但现实是：今天产品说要加日志，明天要加监控，后天说每次工具执行后自动跑一次Git提交。问题来了：每次新需求都去改主循环，代码很快变成一团乱麻，而且改一次就要重新测整个循环逻辑。这其实和前面“权限规则要不要写进循环”是同一类问题的不同表现——新功能的接入点，不应该是循环本身。钩子机制就是为了解决这个问题——在循环的关键节点预埋“事件触发点”，外部代码挂载到这些点上：HOOKS = {
+"UserPromptSubmit": [],
+"PreToolUse": [],
+"PostToolUse": [],
+"Stop": [],
+}
+def register_hook(event_name, handler_fn):
+HOOKS[event_name].append(handler_fn)
+def trigger_hooks(event_name, **kwargs):
+return [handler(**kwargs) for handler in HOOKS[event_name]]主循环里的接入：while True:
+trigger_hooks("UserPromptSubmit", messages=messages)
+response = client.messages.create(...)
+messages.append({"role": "assistant", "content": response.content})
+if response.stop_reason != "tool_use":
+trigger_hooks("Stop", messages=messages)
+break
+for block in response.content:
+if block.type == "tool_use":
+hook_results = trigger_hooks("PreToolUse", tool_name=block.name, input=block.input)
+if any(r.get("block") for r in hook_results if r):
+output = "操作被钩子拦截"
+else:
+output = execute_tool(block.name, block.input)
+trigger_hooks("PostToolUse", tool_name=block.name, input=block.input, output=output)这里有个关键回扣：前面“权限控制”那一节留下的检查逻辑，现在可以实现成一个PreToolUse钩子，而不是写在循环里——权限规则的迭代，完全不涉及循环代码改动，测试时也可以单独测这个钩子函数。PreToolUse钩子的返回值需要有“阻止执行”的能力，这一点很关键——如果钩子只能观察不能干预，权限检查这类场景就没法挂在钩子上，又会破坏“新增功能不改循环”的原则。Claude Code怎么做的：它把钩子做成了外部可配置的——用户/团队可以在配置文件里写“某个事件触发时执行某个外部命令”，不需要改Agent本身的代码。比如“每次工具执行后，运行一个脚本检查代码是否符合lint规则”。这意味着不同业务团队可以独立维护自己的钩子脚本，不需要都去改同一份Agent核心代码，避免“谁动了循环代码导致全公司Agent出问题”的灾难。到这一步，Agent的“地基”算是搭好了——循环鲁棒、工具可扩展、权限有边界、新功能不用动核心代码。但一个新的、更本质的问题马上出现了：复杂任务交给它，它做着做着会“忘了自己在干什么”。︱任务一复杂，Agent就开始“漂移”——怎么让它记住目标如果你给Agent一个稍微复杂点的任务（比如“重构这个模块并补充测试”），你会观察到一个现象：Agent往往会在执行过程中逐渐偏离最初的目标——做着做着，焦点慢慢转移，最后发现绕了一大圈，原本的需求只完成了一半。这个现象有个说法，叫“上下文漂移”。解决方式是强制Agent在动手前先列一个todo清单。这个工具本身不执行任何操作，纯粹是状态存储：class TodoManager:
+def __init__(self):
+self.todos = []
+self.last_update_turn = 0
+self.current_turn = 0
+def write_todos(self, todos):
+self.todos = todos
+self.last_update_turn = self.current_turn
+returnself._render()
+def _render(self):
+marker_map = {"pending": "☐", "in_progress": "▶", "completed": "☑"}
+return"\n".join(f"{marker_map[t['status']]} {t['content']}"for t inself.todos)
+def check_staleness(self):
+ifself.current_turn - self.last_update_turn >= 3:
+pending = sum(1for t inself.todos if t["status"] != "completed")
+if pending > 0:
+return f"提醒：任务清单{self.current_turn - self.last_update_turn}轮没更新了，还有{pending}项未完成"
+return None注意这里和上一节的连接：check_staleness这个函数，挂载到UserPromptSubmit钩子上，在每轮循环开始前调用，如果有提醒就注入一条消息——这是钩子机制第一次真正派上用场的地方，而不只是个抽象概念。def todo_staleness_hook(messages, **kwargs):
+reminder = todo_manager.check_staleness()
+if reminder:
+return {"inject_message": reminder}
+return None
+register_hook("UserPromptSubmit", todo_staleness_hook)Claude Code怎么做的：它的todo工具对“in_progress”状态的数量有隐性约束，提示模型一次只应该有一项任务处于“进行中”。这是在用工具的状态设计去引导模型的行为模式——避免模型同时开很多个“进行中”的任务然后样样都做一半。但任务清单解决的是“思路不漂移”的问题，它没有解决另一个问题：有些子任务本身特别“重”——排查一个bug可能要翻看一堆文件、试好几种思路，产生大量中间信息。这些信息全堆在主对话里，会怎样？︱主线任务被“细节”淹没了——开个“新终端”去处理继续刚才的场景：Agent正在按todo清单推进，其中一项是“找出这个bug的根本原因”。这个子任务可能需要读十几个文件、跑好几次测试、试错好几轮——这些过程如果全部留在主对话的messages里，主流程的上下文会被这些排查细节迅速填满，而这些细节对“主线任务接下来要做什么”其实没有直接帮助，有用的只是最后那个结论。子Agent机制解决的就是这个问题——把这类子任务交给一个全新的、独立的对话上下文去处理，完成后只把结论带回来：SUB_AGENT_SYSTEM_PROMPT = """你是一个专注于特定子任务的助手。
+你会收到一个明确的任务描述，完成后请直接给出结果总结，不要展开过程细节。
+你不能调用 spawn_subagent 工具。"""
+SUB_AGENT_TOOLS = [t for t in TOOLS if t["name"] != "spawn_subagent"]
+def spawn_subagent_handler(task_description):
+sub_messages = [{"role": "user", "content": task_description}]
+whileTrue:
+response = client.messages.create(
+model=MODEL, system=SUB_AGENT_SYSTEM_PROMPT,
+messages=sub_messages, tools=SUB_AGENT_TOOLS,
+)
+sub_messages.append({"role": "assistant", "content": response.content})
+if response.stop_reason != "tool_use":
+return"".join(b.text for b in response.content if b.type == "text")
+results = []
+for block in response.content:
+if block.type == "tool_use":
+action, reason = check_permission(block.name, block.input, session_context)
+output = f"操作被拒绝：{reason}"if action == "deny"else execute_tool(block.name, block.input)
+results.append({"type": "tool_result", "tool_use_id": block.id, "content": output})
+sub_messages.append({"role": "user", "content": results})几个关键点都和前面的内容直接相关：第一，sub_messages是全新列表，和主Agent的messages完全独立——这就是“隔离”的本质，没有复杂机制，就是不共享消息历史。第二，权限检查必须在子Agent里也走一遍，而且用的是同一套session_context——这是上一节“权限控制”这一关在子Agent场景下的延伸，不能因为是“子任务”就绕过去，否则子Agent就成了绕过权限系统的后门。第三，工具集要显式裁剪——spawn_subagent本身要从子Agent的工具列表里移除，否则就是无限递归的隐患。Claude Code怎么做的：它要求子Agent**“在最终回复中包含足够的上下文，让主Agent不需要再去验证”**——子Agent的“汇报质量”是被显式要求的一部分，不是简单说“已完成”，而是要说清楚做了什么、发现了什么、有什么是主Agent接下来需要知道的。这一点在system prompt里花功夫去抠很值得，否则子Agent经常返回没有信息量的总结，主Agent还得再问一遍，隔离的意义就打折了。子Agent机制解决了“单次子任务的细节膨胀”问题。但还有一类更基础的问题没解决：即使没有子任务，一个长会话本身，上下文也会越积越多，迟早会撑爆窗口。︱上下文迟早会满——分层压缩，而不是一刀切无论上下文窗口多大，长任务、多轮对话总有一天会把它填满。这是个必然会发生的事，问题只是“什么时候处理、怎么处理”。如果你只有一种压缩手段——比如“超过阈值就让模型生成一段摘要替换历史”，会发现这个操作本身代价很高（需要额外调用一次模型），而且很多时候问题根本不在“历史太长”，而在某一次工具调用返回了几万字的内容。所以更合理的是分层处理，从轻到重：TOOL_RESULT_BUDGET = 4000  # tokens
+# 第一层：工具结果预算 —— 单个工具结果太长，直接截断
+def truncate_tool_result(content, budget=TOOL_RESULT_BUDGET):
+tokens = encoder.encode(content)
+iflen(tokens) t:
+return content
+truncated = encoder.decode(tokens[:budget])
+return truncated + f"\n\n[内容过长，已截断。完整内容共{len(tokens)}个token，仅显示前{budget}个]"
+# 第二层：snip compact —— 旧的工具结果换成占位符，但保留调用记录
+def snip_old_tool_results(messages, keep_recent=10):
+for msg in messages[:-keep_recent]:
+if msg["role"] == "user"and isinstance(msg["content"], list):
+for block in msg["content"]:
+if isinstance(block, dict) and block.get("type") == "tool_result":
+iflen(str(block["content"])) > 200:
+block["content"] = "[早期工具结果已省略，详见对应的工具调用]"
+# 第三层：micro compact —— 把一段较早的历史压缩成摘要
+def micro_compact(messages, summarize_count=20):
+old_messages = messages[:summarize_count]
+recent_messages = messages[summarize_count:]
+summary_prompt = {
+"role": "user",
+"content": "请用简洁的中文总结以上对话历史，重点保留：用户的原始目标、已经完成的步骤、当前的关键状态、还未解决的问题。"
+}
+summary_response = client.messages.create(model=MODEL, messages=old_messages + [summary_prompt])
+summary_text = "".join(b.text forb in summary_response.content ifb.type == "text")
+return [{"role": "user", "content": f"[历史对话摘要]\n{summary_text}"}] + recent_messages
+def auto_compact(messages):
+current_tokens = count_tokens(messages)
+if current_tokens / CONTEXT_LIMIT
+returnmessages
+snip_old_tool_results(messages)
+if count_tokens(messages) / CONTEXT_LIMIT >= HARD_THRESHOLD:
+messages = micro_compact(messages)
+return messages接入点放在每轮请求之前，顺序很重要：while True:
+messages = auto_compact(messages)
+response = client.messages.create(model=MODEL, system=SYSTEM, messages=messages, tools=TOOLS)
+...snip_old_tool_results保留“工具调用本身”，只清空“结果”——这一点和前面“子Agent”那一节其实是同一种思路的不同应用：都是在“丢弃细节、保留结论”。如果连调用记录都删掉，模型可能“忘记自己已经读过这个文件了”，重新读一遍，反而浪费更多token。micro_compact的摘要prompt明确指出“保留什么”——原始目标、已完成步骤、关键状态、未解决问题这四个点不是随便写的，是反复试出来的。如果只说“总结一下”，生成的摘要往往是流水账，对后续决策帮助有限。Claude Code怎么做的：它有一层我觉得很值得借鉴的“预判式压缩”——当Agent判断自己接下来要进行一个会产生大量输出的操作之前（比如读取一个超大文件），会提前压缩一次上下文，而不是等真的爆了再压。实现关键是给“读大文件”这类工具的handler加一个“预估输出大小”的逻辑，执行前先check上下文余量。压缩解决了“这次会话内”的信息过载问题。但马上引出下一个问题：压缩处理的是“这次会话”，可一旦会话结束，这次积累的所有经验是不是就全部归零了？︱会话结束了，经验也跟着消失了——需要一层“跨会话”的记忆设想一个场景：这次会话里，Agent排查出一个数据库连接超时的根本原因是连接池配置过小。下次遇到类似报错，Agent又要从头排查一遍——因为这个“结论”只存在于已经结束的会话的（被压缩过的）历史里，新会话根本看不到。这就是压缩和记忆的本质区别：压缩管理的是“会话内”的信息密度，记忆管理的是“跨会话”的知识延续。记忆系统一般拆成三个职责清晰的模块：class MemoryStore:
+def __init__(self, storage_path="memory.jsonl"):
+self.storage_path = storage_path
+# ===== 选择：判断什么值得记 =====
+def should_remember(self, conversation_summary):
+keywords = ["最终原因是", "结论：", "解决方案是", "注意：以后", "规范要求"]
+return [conversation_summary] if any(kw in conversation_summary for kw in keywords) else []
+# ===== 提取：变成结构化、可检索的条目 =====
+def extract_memory(self, raw_content, context_tags):
+extraction_prompt = f"""从以下内容中提取一条可以长期复用的知识条目。
+要求：
+1. 用一句话概括核心结论
+2. 标注这条结论适用的场景
+3. 如果没有可复用的明确结论，返回 "NONE"
+内容：{raw_content}
+返回JSON：{{"summary": "...", "applicable_when": "...", "confidence": "high/medium/low"}}"""
+response = client.messages.create(model=MODEL, messages=[{"role": "user", "content": extraction_prompt}])
+result_text = "".join(b.text for b in response.content if b.type == "text")
+try:
+extracted = json.loads(result_text)
+except:
+return None
+if extracted.get("summary") == "NONE":
+return None
+return {
+"id": hashlib.md5(extracted["summary"].encode()).hexdigest()[:8],
+"summary": extracted["summary"],
+"applicable_when": extracted["applicable_when"],
+"confidence": extracted["confidence"],
+"tags": context_tags,
+"created_at": datetime.now().isoformat(),
+}
+# ===== 固化：存储 + 去重 + 检索 =====
+def consolidate(self, memory_entry):
+existing = self._load_all()
+for e inexisting:
+ifself._similarity(e["summary"], memory_entry["summary"]) > 0.85:
+return
+with open(self.storage_path, "a") as f:
+f.write(json.dumps(memory_entry, ensure_ascii=False) + "\n")
+def retrieve(self, query, tags=None, top_k=3):
+all_memories = self._load_all()
+iftags:
+all_memories = [m for m in all_memories if set(tags) & set(m.get("tags", []))]
+scored = [(self._keyword_overlap(query, m["summary"] + " " + m["applicable_when"]), m) for m in all_memories]
+scored.sort(key=lambda x: -x[0])
+return [m for score, m in scored[:top_k] if score > 0]接入方式：会话开始时检索，会话结束时提取固化：def build_system_prompt(user_query, base_prompt):
+relevant_memories = memory_store.retrieve(user_query)
+if relevant_memories:
+memory_section = "\n\n[相关历史经验]\n" + "\n".join(
+f"- {m['summary']}（适用场景：{m['applicable_when']}）" for m in relevant_memories
+)
+return base_prompt + memory_section
+return base_prompt
+def on_session_end(messages):
+conversation_text = "\n".join(str(m["content"]) for m in messages)
+for candidate in memory_store.should_remember(conversation_text):
+entry = memory_store.extract_memory(candidate, context_tags=["troubleshooting"])
+if entry:
+memory_store.consolidate(entry)“选择”这一步千万不要交给模型“自由判断”——早期我试过让模型自己判断“这次对话有没有值得记住的东西”，结果模型几乎每次都觉得“有”，因为任何信息从模型视角看都“可能有用”。改成用关键词规则粗筛之后，误存率明显下降。这和前面“黑名单正则不要写太聪明”是同一个教训：简单粗暴的规则，在“宁可漏判不可错判”的场景里往往比“智能”的判断更可靠。Claude Code怎么做的：它分了“全局记忆”和“项目级记忆”两个层级，且项目级记忆的优先级高于全局记忆。这解决了一个现实问题：同一类问题在不同项目里的“正确做法”可能不同（比如“提交前要不要跑测试”，不同项目要求不一样）。如果记忆系统是扁平的，通用经验和项目特例会互相打架。记忆系统让Agent“记住该记的”。但这又带来一个新问题：被检索出来的记忆、当前任务的上下文、安全规则……这些内容怎么组织进system prompt里，才不会一锅粥？︱system prompt正在变成一个“什么都往里塞”的大箱子走到这一步，system prompt里需要塞的东西已经不少了：基础身份设定、安全规则（权限那一节定下的）、检索出来的相关记忆、当前任务的上下文、技能清单……如果这些全部写成一个大字符串拼接，会出现两个问题：一是太长会稀释模型对当前任务的注意力，二是不同场景需要的内容其实是不一样的，但写死之后没法按场景取舍。解决方式是把system prompt拆成多个独立的section，运行时按条件拼装：class PromptSection:
+def __init__(self, name, content_fn, condition_fn=None, priority=0):
+self.name = name
+self.content_fn = content_fn
+self.condition_fn = condition_fn
+self.priority = priority
+PROMPT_SECTIONS = [
+PromptSection("base_identity", lambda ctx: "你是一个工业流程助手...", priority=100),
+PromptSection("safety_rules", lambda ctx: "安全规则：任何涉及设备启停的操作，必须先确认当前设备状态。", priority=90),
+PromptSection("domain_knowledge", lambda ctx: load_domain_doc(ctx["product_line"]),
+condition_fn=lambda ctx: ctx.get("product_line") isnotNone, priority=50),
+PromptSection("relevant_memories", lambda ctx: build_memory_section(ctx),
+condition_fn=lambda ctx: bool(ctx.get("query")), priority=40),
+PromptSection("skills_overview", skills_overview_section, priority=35),
+PromptSection("current_task_context", lambda ctx: ctx.get("task_context", ""),
+condition_fn=lambda ctx: bool(ctx.get("task_context")), priority=10),
+]
+def assemble_system_prompt(context):
+applicable = [s for s in PROMPT_SECTIONS if s.condition_fn isNoneor s.condition_fn(context)]
+applicable.sort(key=lambda s: -s.priority)
+return"\n\n".join(s.content_fn(context) for s in applicable)priority字段不是随便排的——模型对prompt不同位置内容的注意力是不均匀的，开头和结尾通常更被“认真对待”。安全规则、核心身份这类不能妥协的内容放高优先级（更靠前），“当前任务上下文”这种动态、易变的内容放后面。condition_fn解决了一个常见的反模式：很多system prompt里写了一大段“如果是xx场景这样做，如果是yy场景那样做”——这种条件判断本应该在代码层面完成，不该丢给模型自己去抽取条件分支。Claude Code怎么做的：它有一类section是**“基于当前环境动态生成”**的——实时检测当前项目用的什么语言、什么框架、有没有特定代码风格配置，然后把检测结果拼进prompt，而不是要求用户手动配置。能从环境里自动探测到的信息，就不要让用户手动填——每多一个需要手动配置的字段，系统在新场景下的“开箱即用”程度就打一次折。system prompt的组织问题解决了。但所有这些机制——工具调用、压缩、记忆检索、外部API——任何一个环节都可能出错。出错之后呢？︱出错是常态，关键是“怎么错”决定“怎么救”到这一步，Agent的运行链路已经相当长了：模型生成 → 权限检查 → 工具执行 → 结果回填 → 可能触发压缩 → 可能触发记忆提取……链路越长，出错的环节越多。如果每个环节都是简单的try-except打日志，那么任何一次失败，都可能导致整个任务直接挂掉。错误恢复需要按错误类型分层处理：class ToolExecutionError(Exception):
+def __init__(self, message, error_type, retryable=True):
+super().__init__(message)
+self.error_type = error_type  # "timeout" | "invalid_input" | "permission" | "unknown"
+self.retryable = retryable
+def execute_tool_with_recovery(tool_name, input_params, max_retries=2):
+last_error = None
+for attempt in range(max_retries + 1):
+try:
+return execute_tool(tool_name, input_params)
+except ToolExecutionError as e:
+last_error = e
+ifnot e.retryable:
+break
+if e.error_type == "timeout":
+time.sleep(2 ** attempt)
+continue
+elif e.error_type == "invalid_input":
+returnf"工具调用失败（参数错误）：{str(e)}。请检查参数后重新调用。"
+elif e.error_type == "permission":
+returnf"工具调用被拒绝：{str(e)}"
+else:
+continue
+returnf"工具在{max_retries + 1}次尝试后仍然失败：{str(last_error)}"
+def call_model_with_fallback(messages, system, tools):
+for i, model in enumerate([PRIMARY_MODEL, FALLBACK_MODEL]):
+try:
+return client.messages.create(model=model, system=system, messages=messages, tools=tools)
+except (APIConnectionError, APIStatusError):
+if i == 1:
+raise
+continuetimeout类适合直接重试；invalid_input类重试没意义，正确做法是把错误信息原样返回给模型，让模型重新生成参数——这一步往往比代码层面的重试更有效，模型看到具体错误信息后经常能自己纠正。permission类直接报告，不要重试，重试只会再被拒绝一次。模型层面的fallback要放在工具执行之外——主模型API调用失败时，有个备用模型接管，哪怕能力稍弱，至少能让任务继续推进。这里有个实操细节：fallback模型最好用同一家的小一档模型，因为system prompt和工具描述的写法风格，不同模型家族的适应程度差异很大。Claude Code怎么做的：当某种（工具+错误类型）组合连续失败超过阈值后，它会主动建议模型“换一种方式”，而不是无限重试同一种方法。这其实是关卡1里“检测重复调用”那个思路，延伸到了“重复失败”场景——本质上都是给模型一个“跳出当前思路”的外部信号，因为模型自己很难意识到自己在原地打转。到这里，单次会话内的Agent已经相当健壮了——能动手、有边界、记得目标、上下文不会爆、有跨会话记忆、出错能自愈。但工业场景里，很多任务根本不是“一次会话能搞完”的。如果任务要跨好几天、好几次重启呢？︱任务太长，会话装不下——需要持久化的任务图回到前面“权限控制”那一节留下的悬念：action == "ask"需要长时间挂起等待审批，这意味着Agent的状态需要能被持久化、能被恢复。再往前看，“任务规划”那一节的todo清单是会话内的，一旦会话结束，这个清单也就消失了——但很多工业流程（生产计划、供应链协同）本身就是跨天、跨系统的，不可能在一次会话里跑完。解决方式是把todo清单升级成一个持久化的任务依赖图：class Task:
+def __init__(self, task_id, description, blocked_by=None, status="pending", owner=None):
+self.task_id = task_id
+self.description = description
+self.blocked_by = blocked_by or []
+self.status = status
+self.owner = owner
+class TaskGraph:
+def __init__(self, storage_path="tasks.json"):
+self.storage_path = storage_path
+def _load(self):
+ifnot os.path.exists(self.storage_path):
+return {}
+with open(self.storage_path) as f:
+fcntl.flock(f, fcntl.LOCK_SH)
+data = json.load(f)
+fcntl.flock(f, fcntl.LOCK_UN)
+return {tid: Task(**t) for tid, t in data.items()}
+def _save(self, tasks):
+with open(self.storage_path, "w") as f:
+fcntl.flock(f, fcntl.LOCK_EX)
+json.dump({tid: t.__dict__for tid, t in tasks.items()}, f, ensure_ascii=False, indent=2)
+fcntl.flock(f, fcntl.LOCK_UN)
+def get_runnable_tasks(self):
+tasks = self._load()
+return [t for tid, t in tasks.items() if t.status == "pending"
+and all(tasks.get(d, Task("", "", status="completed")).status == "completed"for d in t.blocked_by)]
+def claim_task(self, task_id, owner):
+tasks = self._load()
+task = tasks.get(task_id)
+if task is None or task.status != "pending":
+return False
+task.status = "in_progress"
+task.owner = owner
+self._save(tasks)
+return True
+def complete_task(self, task_id):
+tasks = self._load()
+if task_id intasks:
+tasks[task_id].status = "completed"
+self._save(tasks)fcntl文件锁是单机部署下最简单可靠的并发控制方式。如果是分布式部署，这部分应该换成数据库的行级锁——claim_task对应的是UPDATE tasks SET status='in_progress', owner=? WHERE id=? AND status='pending'这种语句，通过影响行数判断认领是否成功。get_runnable_tasks这个函数，会在后面“多Agent协作”部分变得非常关键——它把“任务依赖图”翻译成了“当前可以被任何空闲Agent认领的任务列表”。Claude Code怎么做的：每个任务记录里包含一个“上下文快照”——不只是任务描述，还包括“创建这个任务时，Agent当时掌握的关键信息摘要”。这解决了一个现实问题：如果一个任务因为依赖关系被搁置很长时间，执行它的Agent实例可能和创建它的不是同一个，需要重新理解“为什么要做这个任务”——附带上下文摘要能让执行者更快进入状态。这其实是“记忆机制”那一节的思路，在任务系统里的局部应用。任务可以跨会话持久化了。但有些操作本身就很慢——一次编译、一次大批量数据处理可能要跑几分钟到几十分钟。Agent要一直“卡”在这里等吗？︱慢操作不该卡住Agent的“思考”如果Agent调用一个工具去触发一次模型训练或者批量数据同步，这个操作可能要跑半小时。如果Agent的主循环就这么“卡”在这一步等结果，意味着这半小时里Agent什么别的事都做不了——但很多时候，等待结果的同时，Agent其实可以先去处理别的子任务。解决方式是把慢操作丢到后台线程，主循环继续往前走，完成后通过通知“插入”回来：class BackgroundTaskManager:
+def __init__(self):
+self.notification_queue = queue.Queue()
+self.running_tasks = {}
+def submit(self, task_id, fn, *args, **kwargs):
+def wrapper():
+try:
+result = fn(*args, **kwargs)
+self.notification_queue.put({"task_id": task_id, "status": "completed", "result": result})
+except Exception as e:
+self.notification_queue.put({"task_id": task_id, "status": "failed", "error": str(e)})
+finally:
+self.running_tasks.pop(task_id, None)
+thread = threading.Thread(target=wrapper, daemon=True)
+self.running_tasks[task_id] = thread
+thread.start()
+def drain_notifications(self):
+notifications = []
+whilenotself.notification_queue.empty():
+notifications.append(self.notification_queue.get_nowait())
+return notifications
+bg_manager = BackgroundTaskManager()主循环的接入方式，和前面“团队消息”的处理思路是一致的——在每轮循环开始前检查是否有完成通知：while True:
+notifications = bg_manager.drain_notifications()
+if notifications:
+notif_text = "\n".join(
+f"[后台任务 {n['task_id']} {'完成' if n['status']=='completed' else '失败'}]：{n.get('result', n.get('error'))}"
+for n in notifications
+)
+messages.append({"role": "user", "content": f"[系统通知]\n{notif_text}"})
+response = client.messages.create(...)
+...这个接入点的设计很关键：通知不应该“打断”当前正在进行的事情，而是在下一个自然的循环节点被“看到”——如果模型正在执行一连串工具调用，通知会等到这一连串结束、轮到模型“换气”时才被注入，这是符合直觉的。Claude Code怎么做的：长时间运行的后台命令，输出会被持续缓冲，但只在被查询或任务结束时才“展示”给模型，且自动截断保留头尾。这避免了一种情况：一个后台编译任务跑了10分钟产生几万行日志，全部塞给模型瞬间就把上下文打满。这其实是“上下文压缩”那一节“工具结果预算”思路的延伸——后台任务的输出本质上也是一种工具结果，同样需要预算管理。后台任务解决了“慢操作不阻塞主线”的问题。但还有一类任务，根本不需要“触发”——它应该按固定的时间周期自动发生，比如每天早上生成一份生产报告。︱有些任务不需要人来触发——但定时任务最怕“重复执行”定时调度本身的实现不难，但真正的问题在于：如果系统有多个副本在跑，怎么保证同一个定时任务不被多个副本同时触发，跑出重复结果？class CronScheduler:
+def __init__(self, storage_path="cron_jobs.json"):
+self.storage_path = storage_path
+def get_due_jobs(self, now=None):
+now = now or datetime.now(timezone.utc)
+jobs = self._load()
+return [(job_id, job) for job_id, job in jobs.items() if self._is_due(job, now)]
+def _is_due(self, job, now):
+from croniter import croniter
+last_run = job["last_run_at"]
+if last_run isNone:
+returnTrue
+last_run_dt = datetime.fromisoformat(last_run)
+next_run = croniter(job["cron_expr"], last_run_dt).get_next(datetime)
+return now >= next_run.replace(tzinfo=timezone.utc)
+def mark_run(self, job_id, status, run_at=None):
+jobs = self._load()
+jobs[job_id]["last_run_at"] = (run_at or datetime.now(timezone.utc)).isoformat()
+jobs[job_id]["last_run_status"] = status
+self._save(jobs)
+def scheduler_loop(scheduler, check_interval=60):
+whileTrue:
+for job_id, job in scheduler.get_due_jobs():
+scheduler.mark_run(job_id, status="running")  # 先占位
+try:
+run_agent_task(job["task_description"])
+scheduler.mark_run(job_id, status="completed")
+except Exception as e:
+scheduler.mark_run(job_id, status=f"failed: {str(e)}")
+time.sleep(check_interval)关键设计是_is_due的判断依据是last_run_at，而不是“当前时间是否匹配cron表达式”——后者在多副本部署下，每个副本独立判断“现在该不该跑”，很容易重复触发。基于“上次运行时间+cron表达式算出下次该运行的时间”这种方式，只要last_run_at是共享存储，多副本环境下天然不会重复触发。mark_run(job_id, status="running")这一步本身就是“占位”——在任务真正执行前就更新last_run_at，即使执行过程中调度进程崩溃，下次调度循环也不会因为“last_run_at还是上次的值”而重复触发。Claude Code怎么做的：它把“定时触发”和“普通用户消息触发”在Agent看来做成完全一样的输入——定时任务到点之后，不是调用一个特殊的执行函数，而是构造一条和用户消息一模一样的输入，丢进同一个agent_loop。这意味着前面所有为“用户交互”场景写的安全检查、权限控制、错误恢复逻辑，自动对“定时触发”场景也生效，不需要单独写一套。如果“定时触发”走的是独立代码路径，很容易出现“用户交互路径加了权限检查，但定时任务路径忘了加”这种安全漏洞。到这里，单个Agent已经可以独立、持续、自动地运行了。但现实中很多任务的复杂度，已经超出了单个Agent合理的工作量——这时候问题变成了：怎么让多个Agent协同工作，而不是互相添乱？︱一个Agent忙不过来了——但多个Agent凑在一起，第一个问题是“听不懂彼此”假设现在有多个Agent实例在同时工作。第一个直接问题：它们之间怎么传消息？如果A想让B去做一件事，这条“请求”应该怎么发、B怎么知道有新消息？最朴素的实现是基于文件的消息总线：class MessageBus:
+def __init__(self, base_dir="mailboxes"):
+self.base_dir = base_dir
+os.makedirs(base_dir, exist_ok=True)
+def send(self, from_agent, to_agent, message_type, content, ref_id=None):
+message = {
+"from": from_agent, "to": to_agent, "type": message_type,
+"content": content, "ref_id": ref_id, "timestamp": time.time(), "read": False,
+}
+with open(self._inbox_path(to_agent), "a") as f:
+f.write(json.dumps(message, ensure_ascii=False) + "\n")
+def read_unread(self, agent_id, mark_as_read=True):
+path = self._inbox_path(agent_id)
+ifnot os.path.exists(path):
+return []
+all_messages = [json.loads(line) for line in open(path)]
+unread = [m for m in all_messages ifnot m["read"]]
+if mark_as_read and unread:
+for m in all_messages:
+m["read"] = True
+with open(path, "w") as f:
+for m in all_messages:
+f.write(json.dumps(m, ensure_ascii=False) + "\n")
+return unread
+def _inbox_path(self, agent_id):
+return os.path.join(self.base_dir, f"{agent_id}.jsonl")主循环里检查信箱的方式，和前面“后台任务通知”的接入点是一模一样的设计——在每轮循环开始前注入：while True:
+unread = bus.read_unread(my_agent_id)
+if unread:
+msg_text = "\n".join(f"[来自{m['from']}的消息]：{m['content']}" for m in unread)
+messages.append({"role": "user", "content": f"[团队消息]\n{msg_text}"})
+response = client.messages.create(...)
+...但消息总线只解决了“消息能不能送到”，没解决“第二个问题”：如果队友发来的消息和用户发来的消息在格式上无法区分，Agent可能会误以为是用户在跟它说话，做出不恰当的回应（比如对队友说“好的我马上处理”，但这句话本该是给用户看的）。Claude Code怎么做的：Agent之间的消息不是直接拼接进对方对话历史里，而是作为一种“系统消息”单独标注来源（[来自Agent-B的消息]这种前缀）。这看起来是小事，但让模型清楚知道自己在跟谁对话，是多Agent场景下容易被忽视但很关键的细节。消息能传了，来源也分清楚了。第三个问题马上出现：消息内容本身，A和B各自的“理解”可能不一致——A以为发的是“紧急求助”，B看完觉得是“随便提一下”。这就需要一套双方都遵守的格式约定。︱消息能传了，但“说话方式”还得统一如果消息内容是自由格式的文本，A发“帮我看下这个文件有没有问题”——这句话里，B不知道：这是不是紧急的？需要返回什么格式的结果？A现在是在等B回复还是已经去做别的了？解决方式是约定固定的消息schema，并且用工具描述+校验来强制，而不是指望模型自觉遵守：TEAM_MESSAGE_SCHEMA = {
+"request": {"required_fields": ["task_summary", "context", "expected_output_format", "deadline_hint"]},
+"response": {"required_fields": ["ref_id", "status", "result", "notes_for_requester"]},
+}
+def validate_team_message(message_type, content):
+schema = TEAM_MESSAGE_SCHEMA.get(message_type)
+if schema isNone:
+returnFalse, f"未知消息类型：{message_type}"
+missing = [f for f in schema["required_fields"] if f notin content]
+if missing:
+returnFalse, f"消息缺少必需字段：{missing}"
+returnTrue, None工具描述里写清楚格式要求：TOOL_SCHEMAS.append({
+"name": "send_message_to_teammate",
+"description": """向团队中的另一个Agent发送请求消息。消息内容必须是JSON对象，包含：
+- task_summary: 一句话描述这个请求要做什么
+- context: 完成任务需要的背景信息
+- expected_output_format: 期望对方以什么格式返回结果
+- deadline_hint: 紧急程度（"urgent" | "normal" | "low_priority"）""",
+"input_schema": {
+"type": "object",
+"properties": {
+"to_agent": {"type": "string"},
+"message_content": {"type": "object"},
+},
+"required": ["to_agent", "message_content"],
+},
+})validate_team_message放在send_message_to_teammate_handler内部，格式不对直接在工具结果里返回错误，让模型重新组织——这比“在system prompt里反复强调格式要求”可靠得多，跟前面“工具参数错误时让模型自己改”是同一个思路。Claude Code怎么做的：它有一种独立的消息类型叫“计划确认”——当一个Agent准备执行会影响共享资源的较大改动之前，先发一条“我打算这样做，有没有人有不同意见”的消息，等待一个短暂窗口期，没人提异议才正式执行。这本质上是把“权限控制”那一节“高风险操作需要确认”的思路，从“问人”延伸到了“问队友”——很多冲突可以通过这种轻量的“广播+等待”提前规避，而不是等冲突真的发生再处理回退。通信协议有了。但还有一个问题：谁来决定“现在该谁做什么”？如果还是靠一个中心化的“调度者”一个个分配任务，这个调度者本身会不会成为瓶颈？︱不需要“班长”分配任务——但自主认领，怕的是“一窝蜂”前面的get_runnable_tasks已经能列出“当前可以被认领的任务”。最直接的做法是让空闲的Agent自己去看这个列表、自己认领——不需要一个中心化的分配者：class AutonomousWorker:
+def __init__(self, agent_id, task_graph, message_bus, idle_check_interval=10):
+self.agent_id = agent_id
+self.task_graph = task_graph
+self.message_bus = message_bus
+self.idle_check_interval = idle_check_interval
+def run(self):
+whileTrue:
+# 1. 先处理队友消息（优先级最高）
+unread = self.message_bus.read_unread(self.agent_id)
+ifunread:
+self._handle_messages(unread)
+continue
+# 2. 检查是否有可认领的任务
+runnable_tasks = self.task_graph.get_runnable_tasks()
+ifrunnable_tasks:
+task = runnable_tasks[0]
+ifself.task_graph.claim_task(task.task_id, owner=self.agent_id):
+self._execute_task(task)
+continue
+# 3. 没事可做，进入idle
+time.sleep(self.idle_check_interval)
+def _execute_task(self, task):
+try:
+result = run_agent_loop_for_task(task.description, agent_id=self.agent_id)
+self.task_graph.complete_task(task.task_id)
+except Exception as e:
+self.task_graph.mark_failed(task.task_id, error=str(e))但这里马上出现新问题：如果多个Worker同时检查到同一批runnable_tasks，且都倾向于选runnable_tasks[0]，会出现大量claim_task失败——因为只有一个能抢到，这是一种“羊群效应”。简单的缓解方式是给任务列表的顺序加一点随机打散，或者每个Worker按自己的agent_id做hash排序——这样不同Worker“心里的第一选择”天然不一样，减少抢占冲突。另一个值得注意的点：处理消息的优先级要高于认领新任务。如果一个Agent正埋头执行长任务，期间队友发来的求助消息会被堆积；但在每轮idle检查间隙优先响应消息，可以避免“队友在等回复，但这个Agent忙着做自己认领的低优先级任务”的资源错配。Claude Code怎么做的：自主程度是可以“调档”的，而不是非黑即白——同样的Agent可以配置成“完全自主认领执行”、“认领后先发计划等确认再执行”、甚至“每一步工具调用都需要确认”。这些模式背后是同一套循环和工具，只是权限控制那一节的规则集不同——把“自主程度”实现成“权限规则的一个预设档位”，而不是写几套独立逻辑。这让“从半自动逐步过渡到全自动”这个工业落地里非常常见的需求，变成了“调整配置”而不是“重新开发”。自主认领解决了“谁来分配”的问题。但马上出现最后一个并发问题：多个Agent同时在跑各自的任务，如果它们操作的是同一份文件、同一个代码库，会不会互相覆盖？︱多个Agent各干各的——但“各干各的”得有物理边界如果A和B同时在修改同一个项目的文件，即便消息协议再完善、认领机制再合理，只要它们的文件操作发生在同一个目录里，冲突就是迟早的事。解决方式借鉴软件开发里成熟的做法——给每个任务分配独立的工作目录（基于Git worktree）：class WorktreeManager:
+def __init__(self, repo_path, worktree_base="worktrees"):
+self.repo_path = repo_path
+self.worktree_base = worktree_base
+os.makedirs(worktree_base, exist_ok=True)
+def create_worktree(self, task_id):
+branch_name = f"task-{task_id}"
+worktree_path = os.path.join(self.worktree_base, task_id)
+subprocess.run(["git", "branch", branch_name, "main"], cwd=self.repo_path, check=True)
+subprocess.run(["git", "worktree", "add", os.path.abspath(worktree_path), branch_name],
+cwd=self.repo_path, check=True)
+return worktree_path
+def cleanup_worktree(self, task_id, merge_back=False):
+branch_name = f"task-{task_id}"
+worktree_path = os.path.join(self.worktree_base, task_id)
+ifmerge_back:
+subprocess.run(["git", "checkout", "main"], cwd=self.repo_path, check=True)
+subprocess.run(["git", "merge", "--no-ff", branch_name], cwd=self.repo_path, check=True)
+subprocess.run(["git", "worktree", "remove", "--force", worktree_path], cwd=self.repo_path)
+subprocess.run(["git", "branch", "-D", branch_name], cwd=self.repo_path)
+def execute_task_in_isolated_workspace(task, worktree_manager):
+worktree_path = worktree_manager.create_worktree(task.task_id)
+try:
+session_context = {"workspace_root": worktree_path}
+result = run_agent_loop_for_task(task.description, context=session_context)
+worktree_manager.cleanup_worktree(task.task_id, merge_back=True)
+return result
+except Exception:
+worktree_manager.cleanup_worktree(task.task_id, merge_back=False)
+raise这里有个特别值得回扣的设计：session_context["workspace_root"]要和最早“权限控制”那一节的规则联动——还记得那条规则吗？“写入路径不在workspace_root下需要确认”。当每个任务都有自己独立的workspace_root时，这条规则天然就保证了不同任务不会互相写到对方的文件——权限系统和隔离机制是互相增强的，不是两个独立的功能。另一个细节：失败时“不合并但保留分支”——如果任务失败后直接删除整个worktree和分支，出问题的代码改动就彻底丢失了。保留失败的分支，相当于给人工介入留了“案发现场”。Claude Code怎么做的：空闲的worktree不会立刻清理，而是保留一段时间，直到确认相关任务真正“收尾”（代码评审通过或明确放弃）才清理。任务“看起来完成”和“真的不再需要”之间往往有时间差——人工审查、补充修改都可能需要回到这个worktree。隔离机制要考虑的不只是“运行期间互不干扰”，还要考虑“运行结束后的合理过渡期”。︱还剩两个“扩展性”问题：知识太多塞不进去，工具来源太杂理不清到这里，核心的执行链路、记忆链路、协作链路都搭起来了。还剩两类问题，本质上都是“规模变大之后，固定的清单/配置不够用了”。第一个问题：工业场景需要的专业知识非常庞杂——不同产品线的文档、不同行业的合规要求、各种工具手册。如果全部塞进system prompt，会重新触发前面“system prompt变成大箱子”的问题。解决方式还是同一个套路——先给清单，按需展开：class SkillManifest:
+def __init__(self, skills_dir="skills"):
+self.skills_dir = skills_dir
+self._manifest_cache = None
+def list_skills(self):
+ifself._manifest_cache is notNone:
+returnself._manifest_cache
+manifest = []
+for filename in os.listdir(self.skills_dir):
+if filename.endswith(".meta.json"):
+with open(os.path.join(self.skills_dir, filename)) as f:
+meta = json.load(f)
+manifest.append({"skill_id": meta["skill_id"], "description": meta["description"]})
+self._manifest_cache = manifest
+return manifest
+def load_skill_content(self, skill_id):
+content_path = os.path.join(self.skills_dir, f"{skill_id}.md")
+ifnot os.path.exists(content_path):
+return f"错误：技能 {skill_id} 不存在"
+return open(content_path).read()system prompt里只放清单（每个技能一句话），完整内容通过load_skill工具按需加载——如果有20个技能，每个完整文档1000字，全塞进去就是20000字；改成“清单+按需加载”后，这部分开销降到几百字。Claude Code怎么做的：每个技能在清单里的一句话描述，要写得让模型仅凭这句话就能判断“这个任务用不用得上”，不需要加载完整内容去“看看”。这和最早“工具描述质量决定调用准确率”是同一个道理，只是发生在“技能”这个更粗的粒度上。第二个问题：Agent能调用的工具，一部分是内部写的，但越来越多需要接入外部系统——ERP、MES、各种SaaS。如果每接入一个新系统都是一次定制开发，工具池会变得越来越脆弱、越来越难维护。解决方式是通过统一协议接入，工具池做命名空间路由：class MCPToolPool:
+def __init__(self):
+self.mcp_servers = {}
+self.tool_to_server = {}
+def register_server(self, server_name, server_config):
+try:
+tools = mcp_client_list_tools(server_config)
+except Exception:
+return# 某个服务器连不上，不影响其他服务器注册
+self.mcp_servers[server_name] = server_config
+for tool intools:
+namespaced_name = f"{server_name}__{tool['name']}"
+self.tool_to_server[namespaced_name] = server_name
+TOOL_SCHEMAS.append({
+"name": namespaced_name,
+"description": f"[来自{server_name}] {tool['description']}",
+"input_schema": tool["input_schema"],
+})
+TOOL_HANDLERS[namespaced_name] = self._make_handler(server_name, tool["name"])
+def _make_handler(self, server_name, original_tool_name):
+def handler(**kwargs):
+return mcp_client_call_tool(self.mcp_servers[server_name], original_tool_name, kwargs)
+return handler命名空间化（server_name__tool_name）避免不同系统的工具名字冲突，同时让模型从名字上感知“这是哪个系统的能力”。register_server内部对发现工具的调用做了异常捕获——某一个MCP服务器连不上，不应该导致整个工具池初始化失败，工业系统里某个外部系统临时维护是常态。Claude Code怎么做的：工具的“来源标注”会一直保留在描述里，贯穿到最终呈现给模型的工具列表中。当Agent面对几十个来自不同系统的工具时，“这个工具是哪个系统的”本身就是模型做选择时的重要线索——如果用户提到“ERP里的库存数据”，带有[来自erp_system]标注的工具，被正确选中的概率明显更高。︱最后一关：把所有机制凑在一起，会在哪几个地方“打架”前面每解决一个问题，都是在原有基础上“加一层”。走到这里，最后的问题不是再加什么，而是：这些层叠在一起之后，接口顺序对不对、边界清不清楚。根据我自己整合类似系统的经验，最容易出问题的几个交叉点：压缩和记忆的顺序问题：如果上下文压缩把一段对话摘要成了几句话，而记忆系统的“提取”步骤恰好在分析同一段对话——提取出来的记忆条目，会不会引用了已经被压缩掉的细节？实际处理方式是，记忆提取应该发生在压缩之前——每轮循环开始时，先做记忆提取（基于尚未压缩的完整历史），再走压缩流程。这两个机制的触发顺序在主循环里不是任意的，需要显式排序。子Agent和团队成员的边界问题：这两者看起来很像——都是“另一个Agent实例处理一部分工作”。但子Agent是“临时的、用完即弃”的，团队成员是“常驻的、有自己任务队列”的。如果把这两套机制混在一起（比如团队成员本身又频繁spawn子Agent），上下文管理和权限继承会变得很难追踪。这两套机制最好在代码层面物理隔离，即使有相似之处，也不要试图复用同一套抽象——过度抽象在这里带来的维护成本，比代码重复更高。权限系统和自主程度的联动测试：这是最值得投入精力做端到端测试的地方。具体测法是构造一系列边界场景——刚好触发ask规则但又应该被允许的、刚好触发deny规则的、自主Agent在没有人响应ask请求时应该怎么处理（超时降级为deny，还是一直等）。这些场景在单独开发权限模块或自主模块时，很容易被各自的开发者用“假设另一边会正确处理”的方式绕过去，只有放在一起跑端到端测试才会暴露。︱写在最后顺着这条问题链走下来，会发现一个规律：几乎每一个新机制，都不是凌空出现的——它是上一个机制解决了某个问题之后，顺带暴露出来的下一个问题的解法。权限控制里的“ask需要挂起”，埋下了任务持久化的种子；子Agent里“丢弃细节保留结论”的思路，在上下文压缩里又出现了一次；记忆系统里“选择环节要保守”的教训，和最早“黑名单正则不要太聪明”是同一回事。这也是为什么我觉得“先做地基”特别重要——循环、工具、权限、钩子这四个东西，如果在最开始就做得足够干净（工具是纯增量的、权限是独立的钩子、扩展不碰主循环），后面遇到的每一个新问题，大概率都能在已有的接口里找到挂载点。反过来，如果地基本身就是一堆特例堆出来的，后面每解决一个问题，都要先在地基里“挖个洞”才能塞进去——这种项目往往走到一半就推不动了。工业级Agent这件事，拼到最后，拼的不是谁的prompt写得更花，而是谁的底座在面对下一个意料之外的问题时，改动量最小。
+预览时标签不可点
+关闭
+更多
+名称已清空
+微信扫一扫赞赏作者喜欢作者其它金额
+赞赏后展示我的头像
+作品
+暂无作品
+喜欢作者
+其它金额
+¥
+最低赞赏 ¥0
+确定
+返回
+其它金额
+更多
+赞赏金额
+¥
+最低赞赏 ¥0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+0
+.
+关闭
+更多
+搜索「」网络结果
+关闭
+调整当前正文文字大小
+更多
+100%
+​
+留言
+暂无留言
+1条留言
+已无更多数据
+发消息
+写留言:
+微信扫一扫
+关注该公众号
+当前内容可能存在未经审核的第三方商业营销信息，请确认是否继续访问。
+继续访问取消
+微信公众平台广告规范指引
+知道了
+微信扫一扫
+使用小程序
+取消
+允许
+取消
+允许
+取消
+允许
+×
+分析
+微信扫一扫可打开此内容，
+使用完整服务
+多模态智能体
+已关注
+赞
+分享
+推荐
+写留言
+：
+，
+，
+，
+，
+，
+，
+，
+，
+，
+，
+，
+，
+。
+视频
+小程序
+赞
+，轻点两下取消赞
+在看
+，轻点两下取消在看
+分享
+留言
+收藏
+听过
+可在「公众号 > 右上角  > 划线」找到划线过的内容
+我知道了
+,
+,
+选择留言身份
+留言
+暂无留言
+1条留言
+已无更多数据
+发消息
+写留言:
+关闭
+更多
+返回
+的内容会推荐给朋友和关注你的人
+更多
+对关注你的人展示公众号身份
+我知道了
+关闭
+确认提交投诉
+你可以补充投诉原因（选填）
+确定
+生成摘要
+Glarity
+智读
+聊天
+智能搜索
+撰写
+总结页面
+搜索摘要
+创建问答
+创建相关问题
+生成推特帖子
+页面摘要
+视频摘要
+文章摘要
+关键时刻
+Agent
+您选择的文本内容
+想对选中的文本做什么？
+生成摘要
+翻译
+解释
+GPT-4o-Mini
+高级AI查询次数不足
+高级AI查询
+👍GPT-4
+👍Claude 3
+👍Gemini Pro
+升级以获得无限高级AI查询
+您当前的高级AI查询额度已用尽。立即升级您的计划，享受无限高级AI查询。
+获取更多高级AI查询
+本页面不支持摘要及相关功能
+由于浏览器限制，本页面无法使用 AI 聊天。请尝试其他页面
+确 认
+今天有什么可以帮到您？
+今天有什么可以帮到您？
+头脑风暴内容创意
+为我关于城市设计的新播客节目构思内容
+打败塞尔达的Boss
+旷野之息攻略
+规划旅行
+为巴塞罗那的建筑摄影制定计划
+🤖 更多智能体
+GPT-4o-Mini
+全屏聊天
+GPT-4
+高级AI查询次数不足
+高级AI查询
+👍GPT-4
+👍Claude 3
+👍Gemini Pro
+升级以获得无限高级AI查询
+您当前的高级AI查询额度已用尽。立即升级您的计划，享受无限高级AI查询。
+获取更多高级AI查询

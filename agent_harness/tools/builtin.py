@@ -1,0 +1,151 @@
+"""Built-in tool handlers."""
+
+import glob as _glob
+import os
+import re
+import subprocess
+
+from . import tool
+
+# --- edit_file failure tracking ---
+_edit_failures: dict[str, int] = {}
+
+
+@tool(readonly=True)
+def read_file(path: str, max_lines: int = 0, session_context=None) -> str:
+    """Read file contents. Path is relative to workspace_root or absolute.
+
+    Set max_lines to limit output to the first N lines (0 = all).
+    """
+    full = path if os.path.isabs(path) else os.path.join(session_context.workspace_root, path)
+    with open(full, "r", encoding="utf-8") as f:
+        if max_lines > 0:
+            lines = [next(f, None) for _ in range(max_lines)]
+            return "".join(l for l in lines if l is not None)
+        return f.read()
+
+
+@tool(readonly=True)
+def glob(pattern: str, session_context=None) -> str:
+    """List files matching a glob pattern under workspace_root.
+
+    Returns one relative path per line. Use ** for recursive matching.
+    """
+    root = session_context.workspace_root
+    matches = _glob.glob(os.path.join(root, pattern), recursive=True)
+    rel = sorted(os.path.relpath(m, root) for m in matches if os.path.isfile(m))
+    return "\n".join(rel)
+
+
+# ponytail: walks entire tree every call — fine for agent-scale repos, add
+# directory pruning (ripgrep) if multi-million-file monorepos become a target.
+_SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules", ".mypy_cache"}
+
+
+@tool(readonly=True)
+def grep(pattern: str, max_results: int = 50, session_context=None) -> str:
+    """Search file contents under workspace_root using a regex pattern.
+
+    Returns matching lines as 'relative/path:line_num:line'. Stops after
+    max_results matches.
+    """
+    root = session_context.workspace_root
+    regex = re.compile(pattern)
+    hits: list[str] = []
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+        for fname in filenames:
+            fpath = os.path.join(dirpath, fname)
+            try:
+                with open(fpath, "r", encoding="utf-8", errors="strict") as f:
+                    for lineno, line in enumerate(f, 1):
+                        if regex.search(line):
+                            rel = os.path.relpath(fpath, root)
+                            hits.append(f"{rel}:{lineno}:{line.rstrip()}")
+                            if len(hits) >= max_results:
+                                return "\n".join(hits)
+            except (UnicodeDecodeError, OSError):
+                continue
+
+    return "\n".join(hits)
+
+
+@tool(readonly=False)
+def write_file(path: str, content: str, session_context=None) -> str:
+    """Write content to a file, creating it if needed. Path relative to workspace_root.
+    """
+    full = os.path.join(session_context.workspace_root, path)
+    os.makedirs(os.path.dirname(full) or ".", exist_ok=True)
+    with open(full, "w", encoding="utf-8") as f:
+        f.write(content)
+    return f"Wrote {len(content)} chars to {path}"
+
+
+@tool(readonly=False)
+def edit_file(path: str, old_string: str, new_string: str, session_context=None) -> str:
+    """Search-and-replace in a file. old_string must match exactly once.
+
+    If old_string matches 0 or 2+ times, returns an error. After 5 consecutive
+    failures on the same file, suggests using write_file instead.
+    """
+    full = os.path.join(session_context.workspace_root, path)
+    with open(full, "r", encoding="utf-8") as f:
+        content = f.read()
+
+    count = content.count(old_string)
+    if count != 1:
+        _edit_failures[path] = _edit_failures.get(path, 0) + 1
+        msg = f"old_string matched {count} times (expected exactly 1) in {path}"
+        if _edit_failures[path] >= 5:
+            msg += "\n\nConsider using write_file to rewrite the entire file."
+        raise ValueError(msg)
+
+    content = content.replace(old_string, new_string, 1)
+    with open(full, "w", encoding="utf-8") as f:
+        f.write(content)
+    _edit_failures.pop(path, None)
+    return f"Edited {path}: replaced {len(old_string)} chars with {len(new_string)} chars"
+
+
+# --- bash hard blacklist ---
+_BLACKLIST_PATTERNS: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"rm\s+-rf?\s+/(\s|$)"), "rm -rf /"),
+    (re.compile(r"rm\s+-rf?\s+~"), "rm -rf ~"),
+    (re.compile(r":\s*\(\)\s*\{.*\}"), "fork bomb"),
+    (re.compile(r"DROP\s+DATABASE", re.IGNORECASE), "DROP DATABASE"),
+    (re.compile(r"DROP\s+TABLE", re.IGNORECASE), "DROP TABLE"),
+    (re.compile(r"rd\s+/s\s+/q", re.IGNORECASE), "rd /s /q"),
+    (re.compile(r"del\s+/f\s+/s\s+/q", re.IGNORECASE), "del /f /s /q"),
+]
+
+_TRUNCATE_LIMIT = 10000
+
+
+@tool(readonly=False)
+def bash(command: str, timeout: int = 120, session_context=None) -> str:
+    """Execute a shell command. cwd is locked to workspace_root.
+
+    Kills after timeout seconds. stdout+stderr combined; truncated to
+    10000 chars (head+tail) if exceeded. Dangerous commands are blocked.
+    """
+    for regex, desc in _BLACKLIST_PATTERNS:
+        if regex.search(command):
+            raise PermissionError(f"Blocked by hard blacklist: {desc}")
+
+    try:
+        proc = subprocess.run(
+            command,
+            shell=True,
+            cwd=session_context.workspace_root,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        output = proc.stdout + proc.stderr
+        if len(output) > _TRUNCATE_LIMIT:
+            half = _TRUNCATE_LIMIT // 2
+            output = output[:half] + "\n... [truncated] ...\n" + output[-half:]
+        return output
+    except subprocess.TimeoutExpired:
+        return f"Command timed out after {timeout}s and was killed."
