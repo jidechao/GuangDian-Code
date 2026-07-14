@@ -1,7 +1,7 @@
 """Read .env, build SessionContext with workspace_root and Anthropic client."""
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from anthropic import Anthropic
 from dotenv import load_dotenv
@@ -12,6 +12,7 @@ class SessionContext:
     workspace_root: str
     model: str
     client: Anthropic
+    recent_calls: list = field(default_factory=list)
 
 
 def load_config() -> SessionContext:

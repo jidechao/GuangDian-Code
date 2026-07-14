@@ -4,6 +4,8 @@ Depends only on the tools registry interface. Knows nothing about which tools
 exist or what permission rules apply -- those arrive in later tickets.
 """
 
+import json
+import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from .hooks import trigger_hooks
@@ -12,6 +14,13 @@ from .tools import get_handler, get_schemas, is_readonly
 MAX_TOKENS = 4096
 SYSTEM_PROMPT = "You are a helpful coding assistant. Use tools to read files when asked."
 
+_DEDUP_HINT = "\n\n[提示] 相同参数已连续调用 3 次以上，请尝试换思路或调整参数。"
+_TOOL_INTENT_NUDGE = (
+    "You mentioned calling a tool but did not emit a tool_use block. "
+    "Please call the tool properly using the tools API."
+)
+_INTENT_MAX_RETRIES = 2
+
 
 def _print_text(content):
     for block in content:
@@ -19,8 +28,34 @@ def _print_text(content):
             print(block.text)
 
 
+def _track_dedup(block, ctx) -> bool:
+    """Track call signatures in ctx.recent_calls (last 3). Returns True when
+    the same signature appears 3+ times -- the model is stuck in a loop."""
+    recent_calls = getattr(ctx, "recent_calls", None)
+    if recent_calls is None:
+        recent_calls = []
+        ctx.recent_calls = recent_calls
+    signature = (block.name, json.dumps(block.input, sort_keys=True))
+    recent_calls.append(signature)
+    if len(recent_calls) > 3:
+        recent_calls.pop(0)
+    return recent_calls.count(signature) >= 3
+
+
 def _execute_tool(block, ctx):
-    """Run a single tool_use block, return a tool_result dict."""
+    """Run a single tool_use block, return a tool_result dict.
+
+    Wraps _execute_tool_raw with dedup detection (outer layer, not inside the
+    loop control flow).
+    """
+    result = _execute_tool_raw(block, ctx)
+    if _track_dedup(block, ctx):
+        result["content"] += _DEDUP_HINT
+    return result
+
+
+def _execute_tool_raw(block, ctx):
+    """Run a single tool_use block through PreToolUse hooks and handler."""
     for ret in trigger_hooks("PreToolUse", tool_name=block.name, tool_input=block.input, session_context=ctx):
         if isinstance(ret, dict) and ret.get("block"):
             return {"type": "tool_result", "tool_use_id": block.id, "content": ret.get("reason", "blocked by hook")}
@@ -56,12 +91,33 @@ def _dispatch_tools(tool_blocks, ctx):
     return results_map
 
 
+def _has_tool_use_intent(content) -> bool:
+    """Detect residual tool-use intent in text blocks.
+
+    Models sometimes say '调用 read_file' in text but don't emit a tool_use
+    block. When stop_reason says end_turn but this intent lingers, the loop
+    should continue rather than exit.
+    """
+    tool_names = [s["name"] for s in get_schemas()]
+    if not tool_names:
+        return False
+    pattern = re.compile(
+        r"(?:调用|使用|执行)\s*(?:" + "|".join(map(re.escape, tool_names)) + r")"
+    )
+    for block in content:
+        if getattr(block, "type", None) == "text" and pattern.search(block.text):
+            return True
+    return False
+
+
 def run_turn(ctx, messages):
     """Run one user turn: call model, execute tools, feed back results, repeat
     until the model signals end_turn."""
     trigger_hooks("UserPromptSubmit", messages=messages, session_context=ctx)
     tools = get_schemas()
     rounds = 0
+
+    intent_retries = 0
 
     while True:
         rounds += 1
@@ -77,6 +133,10 @@ def run_turn(ctx, messages):
         _print_text(resp.content)
 
         if resp.stop_reason == "end_turn":
+            if intent_retries < _INTENT_MAX_RETRIES and _has_tool_use_intent(resp.content):
+                intent_retries += 1
+                messages.append({"role": "user", "content": _TOOL_INTENT_NUDGE})
+                continue
             trigger_hooks("Stop", rounds=rounds, session_context=ctx)
             return rounds
 
