@@ -12,6 +12,8 @@ from .hooks import trigger_hooks
 from .prompt import assemble_system_prompt
 from .tools import get_handler, get_schemas, is_readonly
 
+from .compression import auto_compact, truncate_tool_result
+
 MAX_TOKENS = 4096
 _DEDUP_HINT = "\n\n[提示] 相同参数已连续调用 3 次以上，请尝试换思路或调整参数。"
 _TOOL_INTENT_NUDGE = (
@@ -120,6 +122,7 @@ def run_turn(ctx, messages):
 
     while True:
         rounds += 1
+        messages = auto_compact(ctx, messages)
         resp = ctx.client.messages.create(
             model=ctx.model,
             max_tokens=MAX_TOKENS,
@@ -146,4 +149,6 @@ def run_turn(ctx, messages):
 
         results_map = _dispatch_tools(tool_blocks, ctx)
         results = [results_map[b.id] for b in tool_blocks]
+        for r in results:
+            r["content"] = truncate_tool_result(r["content"])
         messages.append({"role": "user", "content": results})
