@@ -9,11 +9,10 @@ import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from .hooks import trigger_hooks
+from .prompt import assemble_system_prompt
 from .tools import get_handler, get_schemas, is_readonly
 
 MAX_TOKENS = 4096
-SYSTEM_PROMPT = "You are a helpful coding assistant. Use tools to read files when asked."
-
 _DEDUP_HINT = "\n\n[提示] 相同参数已连续调用 3 次以上，请尝试换思路或调整参数。"
 _TOOL_INTENT_NUDGE = (
     "You mentioned calling a tool but did not emit a tool_use block. "
@@ -124,7 +123,7 @@ def run_turn(ctx, messages):
         resp = ctx.client.messages.create(
             model=ctx.model,
             max_tokens=MAX_TOKENS,
-            system=SYSTEM_PROMPT,
+            system=assemble_system_prompt(ctx),
             messages=messages,
             tools=tools,
         )

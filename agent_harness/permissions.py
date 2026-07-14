@@ -196,6 +196,18 @@ def check_permission(tool_name: str, tool_input: dict, session_context) -> dict 
     return None
 
 
+def safety_summary() -> str:
+    """Human-readable summary of permission constraints for the system prompt."""
+    lines = []
+    blacklist_descs = sorted({desc for _, desc in _BLACKLIST})
+    if blacklist_descs:
+        lines.append("Forbidden operations (hard blacklist): " + ", ".join(blacklist_descs))
+    rule_names = [r.name for r in _CONTEXT_RULES]
+    if rule_names:
+        lines.append("Permission-gated operations: " + ", ".join(rule_names))
+    return "\n".join(lines)
+
+
 def register():
     """Mount check_permission as a PreToolUse hook."""
     register_hook("PreToolUse", check_permission)
