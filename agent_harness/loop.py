@@ -7,6 +7,7 @@ exist or what permission rules apply -- those arrive in later tickets.
 import json
 import re
 import threading
+import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from .hooks import trigger_hooks
@@ -61,7 +62,17 @@ _DEDUP_LOCK = threading.Lock()
 def _print_text(content):
     for block in content:
         if getattr(block, "type", None) == "text":
-            print(block.text)
+            _safe_print(block.text)
+
+
+def _safe_print(text: str):
+    """Print text tolerating encodings (e.g. Windows GBK) that can't represent
+    all of the model's output (emojis, rare CJK). Falls back to replacement."""
+    enc = getattr(sys.stdout, "encoding", "") or ""
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        print(text.encode(enc or "utf-8", "replace").decode(enc or "utf-8", "replace"))
 
 
 def _track_dedup(block, ctx) -> bool:
