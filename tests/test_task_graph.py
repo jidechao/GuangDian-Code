@@ -1,4 +1,4 @@
-﻿"""Unit tests for Task Graph (ticket 02 -- Phase C).
+"""Unit tests for Task Graph (ticket 02 -- Phase C).
 
 SQLite-backed persistent task dependency graph, coexists with TodoManager.
 """
@@ -265,3 +265,136 @@ def test_complete_task_schema():
     props = task_schemas[0]["input_schema"]["properties"]
     assert "task_id" in props
     assert task_schemas[0]["input_schema"]["required"] == ["task_id"]
+
+
+# === Phase D: TaskGraph extensions ============================================
+
+
+def test_claim_task_atomic_grab(tmp_path):
+    """Two callers claim the same pending task; only one wins."""
+    ctx = _make_ctx(tmp_path)
+    r1 = ctx.task_graph.create_task("task A")
+    task_id = _extract_task_id(r1)
+    first = ctx.task_graph.claim_task(task_id, "agent-1")
+    second = ctx.task_graph.claim_task(task_id, "agent-2")
+    assert first is True
+    assert second is False
+    db_path = os.path.join(str(tmp_path), ".agent_tasks.db")
+    conn = sqlite3.connect(db_path)
+    row = conn.execute("SELECT status, owner FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+    conn.close()
+    assert row[0] == "in_progress"
+    assert row[1] == "agent-1"
+
+
+def test_claim_task_returns_false_for_nonexistent(tmp_path):
+    ctx = _make_ctx(tmp_path)
+    assert ctx.task_graph.claim_task("task_nope", "agent-1") is False
+
+
+def test_get_runnable_tasks_filters_blocked_by(tmp_path):
+    """Only pending tasks whose deps are all completed are runnable."""
+    ctx = _make_ctx(tmp_path)
+    r1 = ctx.task_graph.create_task("task A")
+    task_a_id = _extract_task_id(r1)
+    r2 = ctx.task_graph.create_task("task B", blocked_by=[task_a_id])
+    task_b_id = _extract_task_id(r2)
+    r3 = ctx.task_graph.create_task("task C")
+    task_c_id = _extract_task_id(r3)
+    # B is blocked by A; A and C are runnable
+    runnable = ctx.task_graph.get_runnable_tasks()
+    assert task_a_id in runnable
+    assert task_c_id in runnable
+    assert task_b_id not in runnable
+    # Complete A -> B becomes runnable
+    ctx.task_graph.complete_task(task_a_id)
+    runnable = ctx.task_graph.get_runnable_tasks()
+    assert task_b_id in runnable
+
+
+def test_get_runnable_tasks_excludes_claimed(tmp_path):
+    """An in_progress task is not runnable."""
+    ctx = _make_ctx(tmp_path)
+    r1 = ctx.task_graph.create_task("task A")
+    task_id = _extract_task_id(r1)
+    ctx.task_graph.claim_task(task_id, "agent-1")
+    assert task_id not in ctx.task_graph.get_runnable_tasks()
+
+
+def test_get_runnable_tasks_empty(tmp_path):
+    ctx = _make_ctx(tmp_path)
+    assert ctx.task_graph.get_runnable_tasks() == []
+
+
+def test_mark_failed_marks_failed_and_clears_owner(tmp_path):
+    ctx = _make_ctx(tmp_path)
+    r1 = ctx.task_graph.create_task("task A")
+    task_id = _extract_task_id(r1)
+    ctx.task_graph.claim_task(task_id, "agent-1")
+    result = ctx.task_graph.mark_failed(task_id, "merge conflict in foo.py")
+    assert "failed" in result.lower()
+    db_path = os.path.join(str(tmp_path), ".agent_tasks.db")
+    conn = sqlite3.connect(db_path)
+    row = conn.execute("SELECT status, owner, error FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+    conn.close()
+    assert row[0] == "failed"
+    assert row[1] == ""
+    assert "merge conflict" in row[2]
+
+
+def test_mark_failed_not_found(tmp_path):
+    ctx = _make_ctx(tmp_path)
+    result = ctx.task_graph.mark_failed("task_nope", "oops")
+    assert "not found" in result.lower()
+
+
+def test_get_tasks_shows_error_for_failed(tmp_path):
+    ctx = _make_ctx(tmp_path)
+    r1 = ctx.task_graph.create_task("task A")
+    task_id = _extract_task_id(r1)
+    ctx.task_graph.mark_failed(task_id, "merge conflict")
+    result = ctx.task_graph.get_tasks()
+    assert "failed" in result
+    assert "merge conflict" in result
+
+
+def test_init_reclaims_in_progress(tmp_path):
+    """On startup, in_progress tasks are reclaimed to pending (simulating a crash)."""
+    tg1 = TaskGraph(str(tmp_path))
+    r1 = tg1.create_task("task A")
+    task_id = _extract_task_id(r1)
+    assert tg1.claim_task(task_id, "agent-1") is True
+    tg1._conn.close()  # simulate crash without cleanup
+    # Reopen: __init__ reclaims
+    tg2 = TaskGraph(str(tmp_path))
+    conn = sqlite3.connect(os.path.join(str(tmp_path), ".agent_tasks.db"))
+    row = conn.execute("SELECT status, owner FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+    conn.close()
+    assert row[0] == "pending"
+    assert row[1] == ""
+
+
+def test_init_migrates_existing_db_adds_error_column(tmp_path):
+    """An existing db without the error column gets migrated on open."""
+    db_path = os.path.join(str(tmp_path), ".agent_tasks.db")
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE tasks ("
+        "task_id TEXT PRIMARY KEY, description TEXT, blocked_by TEXT, "
+        "status TEXT, owner TEXT, context_snapshot TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO tasks VALUES ('task_test', 'desc', '[]', 'pending', '', '')"
+    )
+    conn.commit()
+    cols_before = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+    conn.close()
+    assert "error" not in cols_before
+    # Open with TaskGraph -> migration runs
+    TaskGraph(str(tmp_path))
+    conn = sqlite3.connect(db_path)
+    cols_after = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+    row = conn.execute("SELECT error FROM tasks WHERE task_id='task_test'").fetchone()
+    conn.close()
+    assert "error" in cols_after
+    assert row[0] == ""

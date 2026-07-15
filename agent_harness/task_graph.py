@@ -18,10 +18,11 @@ _SCHEMA = """\
 CREATE TABLE IF NOT EXISTS tasks (
     task_id          TEXT PRIMARY KEY,
     description      TEXT,
-    blocked_by       TEXT,   -- JSON array of task_ids
+   blocked_by       TEXT,   -- JSON array of task_ids
     status           TEXT,
     owner            TEXT,
-    context_snapshot TEXT
+    context_snapshot TEXT,
+    error            TEXT DEFAULT ''   -- Phase D: failure reason (e.g. merge conflict)
 )"""
 
 
@@ -41,7 +42,16 @@ class TaskGraph:
         # loop's ThreadPoolExecutor, so the connection must be usable across
         # threads. SQLite's serialized mode makes this safe.
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._conn.execute("PRAGMA busy_timeout=5000")
         self._conn.execute(_SCHEMA)
+        # Phase D: add error column to dbs created before this phase
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(tasks)").fetchall()}
+        if "error" not in cols:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN error TEXT DEFAULT ''")
+        # Phase D: reclaim tasks stuck in in_progress from crashed sessions
+        self._conn.execute(
+            "UPDATE tasks SET status='pending', owner='' WHERE status='in_progress'"
+        )
         self._conn.commit()
 
     def create_task(self, description: str, blocked_by: list = None, context_snapshot: str = "") -> str:
@@ -60,18 +70,75 @@ class TaskGraph:
     def get_tasks(self) -> str:
         """Render all tasks with status and blocked_by dependencies."""
         rows = self._conn.execute(
-            "SELECT task_id, description, blocked_by, status, owner, context_snapshot "
+            "SELECT task_id, description, blocked_by, status, owner, context_snapshot, error "
             "FROM tasks ORDER BY rowid"
         ).fetchall()
         if not rows:
             return "(no tasks)"
         lines: list[str] = []
-        for task_id, desc, deps_json, status, owner, _snap in rows:
+        for task_id, desc, deps_json, status, owner, _snap, error in rows:
             deps = json.loads(deps_json) if deps_json else []
             owner_tag = f" [{owner}]" if owner else ""
             dep_tag = f" (blocked_by: {', '.join(deps)})" if deps else ""
-            lines.append(f"- {task_id} [{status}]{owner_tag} {desc}{dep_tag}")
+            err_tag = f" (error: {error})" if error and status == "failed" else ""
+            lines.append(f"- {task_id} [{status}]{owner_tag} {desc}{dep_tag}{err_tag}")
         return "\n".join(lines)
+
+    # -- Phase D: multi-agent collaboration support ---------------------------
+
+    def get_runnable_tasks(self) -> list[str]:
+        """Return task_ids of pending tasks whose blocked_by are all completed.
+
+        Used by AutonomousWorker to find tasks it can claim.
+        """
+        rows = self._conn.execute(
+            "SELECT task_id, blocked_by FROM tasks WHERE status='pending'"
+        ).fetchall()
+        runnable: list[str] = []
+        for task_id, deps_json in rows:
+            deps = json.loads(deps_json) if deps_json else []
+            if deps:
+                placeholders = ",".join("?" * len(deps))
+                incomplete = self._conn.execute(
+                    f"SELECT task_id FROM tasks WHERE task_id IN ({placeholders}) "
+                    "AND status != 'completed'",
+                    deps,
+                ).fetchall()
+                if incomplete:
+                    continue
+            runnable.append(task_id)
+        return runnable
+
+    def claim_task(self, task_id: str, owner: str) -> bool:
+        """Atomically claim a pending task for an owner.
+
+        The WHERE status='pending' guard makes the transition atomic at the
+        SQL level -- concurrent callers can't double-claim, no extra lock
+        needed. Returns True if this caller won the claim.
+        """
+        cur = self._conn.execute(
+            "UPDATE tasks SET status='in_progress', owner=? "
+            "WHERE task_id=? AND status='pending'",
+            (owner, task_id),
+        )
+        self._conn.commit()
+        return cur.rowcount == 1
+
+    def mark_failed(self, task_id: str, error: str = "") -> str:
+        """Mark a task failed, clear owner, store the error reason.
+
+        The worktree+branch are preserved as a crime scene (ADR 0002).
+        The error text lets the main agent see *why* without inspecting
+        the worktree.
+        """
+        cur = self._conn.execute(
+            "UPDATE tasks SET status='failed', owner='', error=? WHERE task_id=?",
+            (error, task_id),
+        )
+        self._conn.commit()
+        if cur.rowcount == 0:
+            return f"Error: task {task_id} not found."
+        return f"Task {task_id} marked failed."
 
     def complete_task(self, task_id: str) -> str:
         """Mark a task completed.
