@@ -56,8 +56,19 @@ def tool(readonly: bool = False):
     return decorator
 
 
-def get_schemas(exclude: str | None = None) -> list[dict]:
-    return [e["schema"] for name, e in _REGISTRY.items() if name != exclude]
+def get_schemas(exclude: str | set[str] | None = None) -> list[dict]:
+    """Return tool schemas, optionally excluding one or more tools.
+
+    exclude accepts a single name (backward compat) or a set of names.
+    Team Member uses exclude={'spawn_subagent', 'add_teammate'}.
+    """
+    if exclude is None:
+        excluded: set[str] = set()
+    elif isinstance(exclude, str):
+        excluded = {exclude}
+    else:
+        excluded = set(exclude)
+    return [e["schema"] for name, e in _REGISTRY.items() if name not in excluded]
 
 
 def get_handler(name: str):

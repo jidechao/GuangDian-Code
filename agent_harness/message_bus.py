@@ -102,3 +102,16 @@ class MessageBus:
                 return {}
             with open(dir_path, "r", encoding="utf-8") as f:
                 return json.load(f)
+
+    def unregister_agent(self, agent_id: str) -> None:
+        """Remove an agent from the team directory (called on worker exit)."""
+        dir_path = os.path.join(self._inboxes_dir, "_directory.json")
+        lock = self._get_lock(dir_path)
+        with lock:
+            if not os.path.exists(dir_path):
+                return
+            with open(dir_path, "r", encoding="utf-8") as f:
+                directory = json.load(f)
+            directory.pop(agent_id, None)
+            with open(dir_path, "w", encoding="utf-8") as f:
+                json.dump(directory, f, ensure_ascii=False)

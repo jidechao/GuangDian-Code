@@ -124,6 +124,13 @@ class TaskGraph:
         self._conn.commit()
         return cur.rowcount == 1
 
+    def get_task_description(self, task_id: str) -> str:
+        """Return the description of a single task (empty if not found)."""
+        row = self._conn.execute(
+            "SELECT description FROM tasks WHERE task_id=?", (task_id,)
+        ).fetchone()
+        return row[0] if row else ""
+
     def mark_failed(self, task_id: str, error: str = "") -> str:
         """Mark a task failed, clear owner, store the error reason.
 

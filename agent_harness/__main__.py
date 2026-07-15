@@ -10,6 +10,7 @@ from . import subagent  # noqa: F401  -- import side-effect: registers spawn_sub
 from . import task_graph  # noqa: F401  -- import side-effect: registers create_task/get_tasks/complete_task
 from . import cron  # noqa: F401  -- import side-effect: registers CronScheduler
 from . import team_message  # noqa: F401  -- import side-effect: registers send_message_to_teammate
+from . import team  # noqa: F401  -- import side-effect: registers add_teammate
 
 
 # -- /scheduler command -------------------------------------------------------
