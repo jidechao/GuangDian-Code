@@ -8,6 +8,7 @@ from dotenv import load_dotenv
 
 from .background import BackgroundTaskManager
 from .cron import CronScheduler
+from .message_bus import MessageBus
 from .task_graph import TaskGraph
 from .todo import TodoManager
 
@@ -26,6 +27,9 @@ class SessionContext:
     # CronScheduler manages its own SQLite connection (cron_jobs table in same db)
     cron_scheduler: "CronScheduler" = field(default=None)
     bg_manager: "BackgroundTaskManager" = field(default_factory=BackgroundTaskManager)
+    # MessageBus for inter-agent communication (Phase D)
+    message_bus: "MessageBus" = field(default=None)
+    agent_id: str = "main"
 
 
 def load_config() -> SessionContext:
@@ -36,6 +40,7 @@ def load_config() -> SessionContext:
     fallback_model = os.environ.get("ANTHROPIC_FALLBACK_MODEL", "")
     client = Anthropic(api_key=api_key, base_url=base_url) if base_url else Anthropic(api_key=api_key)
     workspace_root = os.getcwd()
+    message_bus = MessageBus(workspace_root)
     return SessionContext(
         workspace_root=workspace_root,
         model=model,
@@ -43,4 +48,5 @@ def load_config() -> SessionContext:
         fallback_model=fallback_model,
         task_graph=TaskGraph(workspace_root),
         cron_scheduler=CronScheduler(workspace_root),
+        message_bus=message_bus,
     )

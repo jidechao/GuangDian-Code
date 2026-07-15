@@ -10,6 +10,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from .hooks import trigger_hooks
+from .team_message import _format_team_message
 from .recovery import ToolExecutionError, call_model_with_fallback, execute_tool_with_recovery
 from .prompt import assemble_system_prompt
 from .tools import get_schemas, is_readonly
@@ -30,6 +31,28 @@ def _format_background_notification(note: dict) -> str:
     the Phase B compression mechanism."""
     result = truncate_tool_result(note["result"])
     return f"[Background task] task_id={note['task_id']}, status={note['status']}\n{result}"
+
+
+def _inject_inbox(ctx, messages):
+    """Drain team messages from the MessageBus and merge into messages.
+
+    If the last appended message is a bg-notification user message, team
+    messages are merged into it. Otherwise a separate user message is
+    appended. No-op when there is no message_bus or no unread messages.
+    """
+    bus = getattr(ctx, "message_bus", None)
+    if bus is None:
+        return
+    agent_id = getattr(ctx, "agent_id", "main")
+    unread = bus.read_unread(agent_id)
+    if not unread:
+        return
+    team_text = "\n\n".join(_format_team_message(m) for m in unread)
+    # try to merge into the last user message (bg notifications)
+    if messages and messages[-1].get("role") == "user" and isinstance(messages[-1].get("content"), str):
+        messages[-1]["content"] += "\n\n" + team_text
+    else:
+        messages.append({"role": "user", "content": team_text})
 
 
 _DEDUP_LOCK = threading.Lock()
@@ -146,6 +169,7 @@ def run_turn(ctx, messages):
                     "role": "user",
                     "content": "\n\n".join(_format_background_notification(n) for n in notes),
                 })
+        _inject_inbox(ctx, messages)
         resp = call_model_with_fallback(
             ctx,
             max_tokens=MAX_TOKENS,

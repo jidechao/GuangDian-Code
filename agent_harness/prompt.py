@@ -66,5 +66,36 @@ def _safety_rules_content(ctx) -> str:
     return f"## Safety Rules\n{summary}" if summary else ""
 
 
+def _team_directory_condition(ctx) -> bool:
+    """Show the team directory only when a MessageBus exists and has members."""
+    bus = getattr(ctx, "message_bus", None)
+    if bus is None:
+        return False
+    members = bus.list_members()
+    # don't show if only the main agent is registered (solo is the default)
+    return len(members) > 0
+
+
+def _team_directory_content(ctx) -> str:
+    bus = getattr(ctx, "message_bus", None)
+    if bus is None:
+        return ""
+    members = bus.list_members()
+    if not members:
+        return ""
+    lines = ["## Team Directory"]
+    for agent_id, role in members.items():
+        lines.append(f"- {agent_id}: {role}" if role else f"- {agent_id}")
+    return "\n".join(lines)
+
+
 register_section(PromptSection(name="base_identity", content_fn=_base_identity_content, priority=100))
 register_section(PromptSection(name="safety_rules", content_fn=_safety_rules_content, priority=90))
+register_section(
+    PromptSection(
+        name="team_directory",
+        content_fn=_team_directory_content,
+        priority=50,
+        condition_fn=_team_directory_condition,
+    )
+)

@@ -9,6 +9,7 @@ from .tools import builtin  # noqa: F401  -- import side-effect: registers tools
 from . import subagent  # noqa: F401  -- import side-effect: registers spawn_subagent
 from . import task_graph  # noqa: F401  -- import side-effect: registers create_task/get_tasks/complete_task
 from . import cron  # noqa: F401  -- import side-effect: registers CronScheduler
+from . import team_message  # noqa: F401  -- import side-effect: registers send_message_to_teammate
 
 
 # -- /scheduler command -------------------------------------------------------
@@ -70,7 +71,7 @@ def _cron_prompt_hook(session_context=None, **kwargs):
     """UserPromptSubmit hook: check due cron jobs and print a notice.
 
     In interactive mode, this gives the user visibility into pending cron
-    jobs without running them automatically.
+    jobs. Due jobs are also injected into messages so the model is aware.
     """
     sched = getattr(session_context, "cron_scheduler", None)
     if sched is None:
@@ -81,6 +82,14 @@ def _cron_prompt_hook(session_context=None, **kwargs):
             f"{j['job_id']} [{j['cron_expr']}] {j['task_description']}" for j in due
         )
         print(f"[Cron] {len(due)} job(s) due: {job_list}")
+        # Inject into messages so the model can act on due cron jobs
+        messages = kwargs.get("messages")
+        if messages:
+            last = messages[-1]
+            if isinstance(last.get("content"), str):
+                last["content"] += (
+                    f"\n\n[Cron notice] {len(due)} job(s) due: {job_list}"
+                )
     return None
 
 
@@ -105,7 +114,7 @@ def _run_cron_mode(ctx):
         sys.exit(0)
     finally:
         from .hooks import trigger_hooks
-        trigger_hooks("SessionEnd", messages=[], session_context=ctx)
+        trigger_hooks("SessionEnd", messages=ctx.cron_scheduler.all_messages, session_context=ctx)
 
 
 def main():
