@@ -7,6 +7,7 @@ from anthropic import Anthropic
 from dotenv import load_dotenv
 
 from .background import BackgroundTaskManager
+from .cron import CronScheduler
 from .task_graph import TaskGraph
 from .todo import TodoManager
 
@@ -22,6 +23,8 @@ class SessionContext:
     fallback_model: str = ""
     # TaskGraph manages its own SQLite connection at workspace_root/.agent_tasks.db
     task_graph: "TaskGraph" = field(default=None)
+    # CronScheduler manages its own SQLite connection (cron_jobs table in same db)
+    cron_scheduler: "CronScheduler" = field(default=None)
     bg_manager: "BackgroundTaskManager" = field(default_factory=BackgroundTaskManager)
 
 
@@ -39,4 +42,5 @@ def load_config() -> SessionContext:
         client=client,
         fallback_model=fallback_model,
         task_graph=TaskGraph(workspace_root),
+        cron_scheduler=CronScheduler(workspace_root),
     )
