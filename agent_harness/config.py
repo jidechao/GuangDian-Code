@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from anthropic import Anthropic
 from dotenv import load_dotenv
 
+from .todo import TodoManager
+
 
 @dataclass
 class SessionContext:
@@ -13,6 +15,7 @@ class SessionContext:
     model: str
     client: Anthropic
     recent_calls: list = field(default_factory=list)
+    todo_manager: "TodoManager" = field(default_factory=lambda: TodoManager())
 
 
 def load_config() -> SessionContext:
