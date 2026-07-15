@@ -1,4 +1,4 @@
-"""Task Graph: persistent cross-session task dependency graph (SQLite).
+﻿"""Task Graph: persistent cross-session task dependency graph (SQLite).
 
 Coexists with TodoManager -- TodoManager tracks the session, Task Graph
 tracks the workspace across sessions/restarts. Storage is
@@ -71,24 +71,36 @@ class TaskGraph:
         return "\n".join(lines)
 
     def complete_task(self, task_id: str) -> str:
-        """Atomically mark a task completed via a WHERE-conditioned update.
+        """Mark a task completed.
 
-        The WHERE status != 'completed' guard makes the transition atomic at
-        the DB level -- concurrent callers can't double-complete, no fcntl
-        file lock needed.
+        Refuses if any blocked_by dependency is still incomplete (the
+        dependency-ordering invariant). The WHERE status != 'completed'
+        guard on the UPDATE makes the transition atomic at the DB level --
+        concurrent callers can't double-complete, no fcntl file lock needed.
         """
+        row = self._conn.execute(
+            "SELECT blocked_by, status FROM tasks WHERE task_id=?", (task_id,)
+        ).fetchone()
+        if row is None:
+            return f"Error: task {task_id} not found."
+        deps_json, _status = row
+        deps = json.loads(deps_json) if deps_json else []
+        if deps:
+            placeholders = ",".join("?" * len(deps))
+            incomplete = self._conn.execute(
+                f"SELECT task_id FROM tasks WHERE task_id IN ({placeholders}) "
+                "AND status != 'completed'",
+                deps,
+            ).fetchall()
+            if incomplete:
+                blocked = ", ".join(r[0] for r in incomplete)
+                return f"Error: task {task_id} blocked by incomplete dependencies: {blocked}."
         cur = self._conn.execute(
             "UPDATE tasks SET status='completed' WHERE task_id=? AND status!='completed'",
             (task_id,),
         )
         self._conn.commit()
         if cur.rowcount == 0:
-            # Either it never existed, or it was already completed.
-            row = self._conn.execute(
-                "SELECT status FROM tasks WHERE task_id=?", (task_id,)
-            ).fetchone()
-            if row is None:
-                return f"Error: task {task_id} not found."
             return f"Task {task_id} is already completed."
         return f"Completed task {task_id}."
 
@@ -116,5 +128,5 @@ def get_tasks(session_context=None) -> str:
 
 @tool(readonly=False)
 def complete_task(task_id: str, session_context=None) -> str:
-    """Mark a persistent task as completed."""
+    """Mark a persistent task as completed. Refuses if dependencies are incomplete."""
     return session_context.task_graph.complete_task(task_id)

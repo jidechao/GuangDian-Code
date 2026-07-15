@@ -140,6 +140,35 @@ def test_complete_task_atomic_guard(tmp_path):
     assert "already" in result.lower() or "completed" in result.lower()
 
 
+def test_complete_task_blocked_by_incomplete(tmp_path):
+    """Cannot complete a task whose blocked_by dependencies are not done."""
+    ctx = _make_ctx(tmp_path)
+    r1 = ctx.task_graph.create_task("task A")
+    task_a_id = _extract_task_id(r1)
+    r2 = ctx.task_graph.create_task("task B", blocked_by=[task_a_id])
+    task_b_id = _extract_task_id(r2)
+    result = ctx.task_graph.complete_task(task_b_id)
+    assert "blocked" in result.lower() or "incomplete" in result.lower()
+    # task B should still be pending
+    db_path = os.path.join(str(tmp_path), ".agent_tasks.db")
+    conn = sqlite3.connect(db_path)
+    row = conn.execute("SELECT status FROM tasks WHERE task_id=?", (task_b_id,)).fetchone()
+    conn.close()
+    assert row[0] == "pending"
+
+
+def test_complete_task_after_dependency_done(tmp_path):
+    """After blocked_by dependency is completed, task can be completed."""
+    ctx = _make_ctx(tmp_path)
+    r1 = ctx.task_graph.create_task("task A")
+    task_a_id = _extract_task_id(r1)
+    r2 = ctx.task_graph.create_task("task B", blocked_by=[task_a_id])
+    task_b_id = _extract_task_id(r2)
+    ctx.task_graph.complete_task(task_a_id)
+    result = ctx.task_graph.complete_task(task_b_id)
+    assert "Completed" in result
+
+
 # === blocked_by: dependency tracking ===
 
 def test_get_tasks_shows_blocked_dependencies(tmp_path):
