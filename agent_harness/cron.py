@@ -46,7 +46,9 @@ class CronScheduler:
         self.workspace_root = workspace_root
         self.db_path = os.path.join(workspace_root, ".agent_tasks.db")
         self.config_path = os.path.join(workspace_root, _CONFIG_FILE)
-        self._conn = sqlite3.connect(self.db_path)
+        # check_same_thread=False: readonly cron tools may dispatch via the
+        # loop's ThreadPoolExecutor; SQLite serialized mode makes this safe.
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.execute(_SCHEMA)
         self._conn.commit()
 

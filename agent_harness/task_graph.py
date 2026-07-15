@@ -37,7 +37,10 @@ class TaskGraph:
     def __init__(self, workspace_root: str):
         self.workspace_root = workspace_root
         self.db_path = os.path.join(workspace_root, ".agent_tasks.db")
-        self._conn = sqlite3.connect(self.db_path)
+        # check_same_thread=False: readonly tools (get_tasks) dispatch via the
+        # loop's ThreadPoolExecutor, so the connection must be usable across
+        # threads. SQLite's serialized mode makes this safe.
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.execute(_SCHEMA)
         self._conn.commit()
 
