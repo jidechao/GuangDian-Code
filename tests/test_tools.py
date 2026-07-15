@@ -163,9 +163,10 @@ def test_bash_success(tmp_path):
 
 
 def test_bash_timeout(tmp_path):
-    # Windows ping runs ~3s with -n 3
-    result = builtin.bash(command="ping -n 10 127.0.0.1", timeout=2, session_context=_ctx(tmp_path))
-    assert "timed out" in result.lower()
+    """bash lets TimeoutExpired bubble up (ticket 01). Recovery layer catches it."""
+    import subprocess
+    with pytest.raises(subprocess.TimeoutExpired):
+        builtin.bash(command="ping -n 10 127.0.0.1", timeout=2, session_context=_ctx(tmp_path))
 
 
 def test_bash_output_truncation(tmp_path):

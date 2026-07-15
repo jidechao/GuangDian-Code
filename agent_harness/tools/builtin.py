@@ -7,6 +7,10 @@ import subprocess
 
 from . import tool
 
+def _resolve_path(path: str, session_context) -> str:
+    """Resolve a tool path relative to workspace_root."""
+    return path if os.path.isabs(path) else os.path.join(session_context.workspace_root, path)
+
 # --- edit_file failure tracking ---
 _edit_failures: dict[str, int] = {}
 
@@ -17,7 +21,7 @@ def read_file(path: str, max_lines: int = 0, session_context=None) -> str:
 
     Set max_lines to limit output to the first N lines (0 = all).
     """
-    full = path if os.path.isabs(path) else os.path.join(session_context.workspace_root, path)
+    full = _resolve_path(path, session_context)
     with open(full, "r", encoding="utf-8") as f:
         if max_lines > 0:
             lines = [next(f, None) for _ in range(max_lines)]
@@ -75,7 +79,7 @@ def grep(pattern: str, max_results: int = 50, session_context=None) -> str:
 def write_file(path: str, content: str, session_context=None) -> str:
     """Write content to a file, creating it if needed. Path relative to workspace_root.
     """
-    full = os.path.join(session_context.workspace_root, path)
+    full = _resolve_path(path, session_context)
     os.makedirs(os.path.dirname(full) or ".", exist_ok=True)
     with open(full, "w", encoding="utf-8") as f:
         f.write(content)
@@ -89,7 +93,7 @@ def edit_file(path: str, old_string: str, new_string: str, session_context=None)
     If old_string matches 0 or 2+ times, returns an error. After 5 consecutive
     failures on the same file, suggests using write_file instead.
     """
-    full = os.path.join(session_context.workspace_root, path)
+    full = _resolve_path(path, session_context)
     with open(full, "r", encoding="utf-8") as f:
         content = f.read()
 
@@ -112,25 +116,25 @@ _TRUNCATE_LIMIT = 10000
 
 
 @tool(readonly=False)
+@tool(readonly=False)
 def bash(command: str, timeout: int = 120, session_context=None) -> str:
     """Execute a shell command. cwd is locked to workspace_root.
 
     Kills after timeout seconds. stdout+stderr combined; truncated to
-    10000 chars (head+tail) if exceeded.
+    10000 chars (head+tail) if exceeded. Timeout capped at 120s.
     """
-    try:
-        proc = subprocess.run(
-            command,
-            shell=True,
-            cwd=session_context.workspace_root,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-        output = proc.stdout + proc.stderr
-        if len(output) > _TRUNCATE_LIMIT:
-            half = _TRUNCATE_LIMIT // 2
-            output = output[:half] + "\n... [truncated] ...\n" + output[-half:]
-        return output
-    except subprocess.TimeoutExpired:
-        return f"Command timed out after {timeout}s and was killed."
+    # TimeoutExpired bubbles up to recovery layer for classified retry.
+    timeout = min(timeout, 120)
+    proc = subprocess.run(
+        command,
+        shell=True,
+        cwd=session_context.workspace_root,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    output = proc.stdout + proc.stderr
+    if len(output) > _TRUNCATE_LIMIT:
+        half = _TRUNCATE_LIMIT // 2
+        output = output[:half] + "\n... [truncated] ...\n" + output[-half:]
+    return output

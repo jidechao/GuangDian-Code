@@ -6,11 +6,13 @@ exist or what permission rules apply -- those arrive in later tickets.
 
 import json
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from .hooks import trigger_hooks
+from .recovery import ToolExecutionError, call_model_with_fallback, execute_tool_with_recovery
 from .prompt import assemble_system_prompt
-from .tools import get_handler, get_schemas, is_readonly
+from .tools import get_schemas, is_readonly
 
 from .compression import auto_compact, truncate_tool_result
 
@@ -21,6 +23,7 @@ _TOOL_INTENT_NUDGE = (
     "Please call the tool properly using the tools API."
 )
 _INTENT_MAX_RETRIES = 2
+_DEDUP_LOCK = threading.Lock()
 
 
 def _print_text(content):
@@ -32,15 +35,16 @@ def _print_text(content):
 def _track_dedup(block, ctx) -> bool:
     """Track call signatures in ctx.recent_calls (last 3). Returns True when
     the same signature appears 3+ times -- the model is stuck in a loop."""
-    recent_calls = getattr(ctx, "recent_calls", None)
-    if recent_calls is None:
-        recent_calls = []
-        ctx.recent_calls = recent_calls
-    signature = (block.name, json.dumps(block.input, sort_keys=True))
-    recent_calls.append(signature)
-    if len(recent_calls) > 3:
-        recent_calls.pop(0)
-    return recent_calls.count(signature) >= 3
+    with _DEDUP_LOCK:
+        recent_calls = getattr(ctx, "recent_calls", None)
+        if recent_calls is None:
+            recent_calls = []
+            ctx.recent_calls = recent_calls
+        signature = (block.name, json.dumps(block.input, sort_keys=True))
+        recent_calls.append(signature)
+        if len(recent_calls) > 3:
+            recent_calls.pop(0)
+        return recent_calls.count(signature) >= 3
 
 
 def _execute_tool(block, ctx):
@@ -60,11 +64,12 @@ def _execute_tool_raw(block, ctx):
     for ret in trigger_hooks("PreToolUse", tool_name=block.name, tool_input=block.input, session_context=ctx):
         if isinstance(ret, dict) and ret.get("block"):
             return {"type": "tool_result", "tool_use_id": block.id, "content": ret.get("reason", "blocked by hook")}
-    handler = get_handler(block.name)
     try:
-        result = handler(**block.input, session_context=ctx)
+        result = execute_tool_with_recovery(block.name, block.input, ctx)
         trigger_hooks("PostToolUse", tool_name=block.name, tool_input=block.input, tool_result=result, session_context=ctx)
         return {"type": "tool_result", "tool_use_id": block.id, "content": str(result)}
+    except ToolExecutionError as exc:
+        return {"type": "tool_result", "tool_use_id": block.id, "content": str(exc), "is_error": True}
     except Exception as exc:
         return {"type": "tool_result", "tool_use_id": block.id, "content": f"Error: {exc}", "is_error": True}
 
@@ -103,7 +108,8 @@ def _has_tool_use_intent(content) -> bool:
     if not tool_names:
         return False
     pattern = re.compile(
-        r"(?:调用|使用|执行)\s*(?:" + "|".join(map(re.escape, tool_names)) + r")"
+        r"(?:调用|使用|执行|call|use|invoke)\s*(?:" + "|".join(map(re.escape, tool_names)) + r")",
+        re.IGNORECASE,
     )
     for block in content:
         if getattr(block, "type", None) == "text" and pattern.search(block.text):
@@ -123,8 +129,8 @@ def run_turn(ctx, messages):
     while True:
         rounds += 1
         messages = auto_compact(ctx, messages)
-        resp = ctx.client.messages.create(
-            model=ctx.model,
+        resp = call_model_with_fallback(
+            ctx,
             max_tokens=MAX_TOKENS,
             system=assemble_system_prompt(ctx),
             messages=messages,
