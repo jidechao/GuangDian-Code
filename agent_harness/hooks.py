@@ -10,6 +10,7 @@ HOOKS: dict[str, list] = {
     "PreToolUse": [],
     "PostToolUse": [],
     "Stop": [],
+    "SessionEnd": [],
 }
 
 

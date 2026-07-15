@@ -11,6 +11,7 @@ from .tools import builtin  # noqa: F401  -- import side-effect: registers tools
 def main():
     ctx = load_config()
     register_permissions()
+    from . import memory  # noqa: F401  -- side-effect: registers SessionEnd hook + memory section
     messages: list = []
     turn_count = 0
 
@@ -27,6 +28,7 @@ def main():
                 continue
 
             messages.append({"role": "user", "content": user_input})
+            ctx.current_query = user_input
             turn_count += 1
 
             print()
@@ -35,6 +37,9 @@ def main():
     except KeyboardInterrupt:
         print(f"\n\n[Interrupted] turns={turn_count}. Bye.")
         sys.exit(0)
+    finally:
+        from .hooks import trigger_hooks
+        trigger_hooks("SessionEnd", messages=messages, session_context=ctx)
 
 
 if __name__ == "__main__":
