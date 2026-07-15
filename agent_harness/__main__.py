@@ -6,6 +6,7 @@ from .config import load_config
 from .loop import run_turn
 from .permissions import register as register_permissions
 from .tools import builtin  # noqa: F401  -- import side-effect: registers tools
+from . import subagent  # noqa: F401  -- import side-effect: registers spawn_subagent
 
 
 def main():

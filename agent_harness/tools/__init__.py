@@ -56,8 +56,8 @@ def tool(readonly: bool = False):
     return decorator
 
 
-def get_schemas() -> list[dict]:
-    return [e["schema"] for e in _REGISTRY.values()]
+def get_schemas(exclude: str | None = None) -> list[dict]:
+    return [e["schema"] for name, e in _REGISTRY.items() if name != exclude]
 
 
 def get_handler(name: str):
