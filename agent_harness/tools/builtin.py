@@ -4,6 +4,7 @@ import glob as _glob
 import os
 import re
 import subprocess
+import uuid
 
 from . import tool
 
@@ -115,20 +116,14 @@ def edit_file(path: str, old_string: str, new_string: str, session_context=None)
 _TRUNCATE_LIMIT = 10000
 
 
-@tool(readonly=False)
-@tool(readonly=False)
-def bash(command: str, timeout: int = 120, session_context=None) -> str:
-    """Execute a shell command. cwd is locked to workspace_root.
-
-    Kills after timeout seconds. stdout+stderr combined; truncated to
-    10000 chars (head+tail) if exceeded. Timeout capped at 120s.
-    """
+def _run_bash_sync(command: str, timeout: int, cwd: str) -> str:
+    """Core synchronous bash execution, shared by foreground and background paths."""
     # TimeoutExpired bubbles up to recovery layer for classified retry.
     timeout = min(timeout, 120)
     proc = subprocess.run(
         command,
         shell=True,
-        cwd=session_context.workspace_root,
+        cwd=cwd,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -138,3 +133,21 @@ def bash(command: str, timeout: int = 120, session_context=None) -> str:
         half = _TRUNCATE_LIMIT // 2
         output = output[:half] + "\n... [truncated] ...\n" + output[-half:]
     return output
+
+
+@tool(readonly=False)
+def bash(command: str, timeout: int = 120, background: bool = False, session_context=None) -> str:
+    """Execute a shell command. cwd is locked to workspace_root.
+
+    Kills after timeout seconds. stdout+stderr combined; truncated to
+    10000 chars (head+tail) if exceeded. Timeout capped at 120s.
+    When background=True, the command runs on a daemon thread and a task_id
+    is returned immediately without blocking the agent loop.
+    """
+    if background:
+        task_id = f"bg-{uuid.uuid4().hex[:10]}"
+        session_context.bg_manager.submit(
+            task_id, _run_bash_sync, command, timeout, session_context.workspace_root
+        )
+        return f"[Background task submitted, task_id={task_id}]"
+    return _run_bash_sync(command, timeout, session_context.workspace_root)

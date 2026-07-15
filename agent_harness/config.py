@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from anthropic import Anthropic
 from dotenv import load_dotenv
 
+from .background import BackgroundTaskManager
 from .task_graph import TaskGraph
 from .todo import TodoManager
 
@@ -21,6 +22,7 @@ class SessionContext:
     fallback_model: str = ""
     # TaskGraph manages its own SQLite connection at workspace_root/.agent_tasks.db
     task_graph: "TaskGraph" = field(default=None)
+    bg_manager: "BackgroundTaskManager" = field(default_factory=BackgroundTaskManager)
 
 
 def load_config() -> SessionContext:

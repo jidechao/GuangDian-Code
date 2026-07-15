@@ -23,6 +23,15 @@ _TOOL_INTENT_NUDGE = (
     "Please call the tool properly using the tools API."
 )
 _INTENT_MAX_RETRIES = 2
+
+
+def _format_background_notification(note: dict) -> str:
+    """Format one background notification, truncating the result via
+    the Phase B compression mechanism."""
+    result = truncate_tool_result(note["result"])
+    return f"[Background task] task_id={note['task_id']}, status={note['status']}\n{result}"
+
+
 _DEDUP_LOCK = threading.Lock()
 
 
@@ -129,6 +138,14 @@ def run_turn(ctx, messages):
     while True:
         rounds += 1
         messages = auto_compact(ctx, messages)
+        bg_manager = getattr(ctx, "bg_manager", None)
+        if bg_manager is not None:
+            notes = bg_manager.drain_notifications()
+            if notes:
+                messages.append({
+                    "role": "user",
+                    "content": "\n\n".join(_format_background_notification(n) for n in notes),
+                })
         resp = call_model_with_fallback(
             ctx,
             max_tokens=MAX_TOKENS,
