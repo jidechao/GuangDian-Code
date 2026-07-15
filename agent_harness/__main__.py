@@ -7,6 +7,7 @@ from .loop import run_turn
 from .permissions import register as register_permissions
 from .tools import builtin  # noqa: F401  -- import side-effect: registers tools
 from . import subagent  # noqa: F401  -- import side-effect: registers spawn_subagent
+from . import task_graph  # noqa: F401  -- import side-effect: registers create_task/get_tasks/complete_task
 
 
 def main():

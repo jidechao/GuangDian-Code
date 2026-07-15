@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from anthropic import Anthropic
 from dotenv import load_dotenv
 
+from .task_graph import TaskGraph
 from .todo import TodoManager
 
 
@@ -18,6 +19,8 @@ class SessionContext:
     todo_manager: "TodoManager" = field(default_factory=lambda: TodoManager())
     current_query: str = ""
     fallback_model: str = ""
+    # TaskGraph manages its own SQLite connection at workspace_root/.agent_tasks.db
+    task_graph: "TaskGraph" = field(default=None)
 
 
 def load_config() -> SessionContext:
@@ -27,9 +30,11 @@ def load_config() -> SessionContext:
     model = os.environ.get("ANTHROPIC_DEFAULT_MODEL", "")
     fallback_model = os.environ.get("ANTHROPIC_FALLBACK_MODEL", "")
     client = Anthropic(api_key=api_key, base_url=base_url) if base_url else Anthropic(api_key=api_key)
+    workspace_root = os.getcwd()
     return SessionContext(
-        workspace_root=os.getcwd(),
+        workspace_root=workspace_root,
         model=model,
         client=client,
         fallback_model=fallback_model,
+        task_graph=TaskGraph(workspace_root),
     )
