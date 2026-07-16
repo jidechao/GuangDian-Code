@@ -18,7 +18,7 @@ from .tools import get_schemas, is_readonly
 
 from .compression import auto_compact, truncate_tool_result
 
-MAX_TOKENS = 16384
+MAX_TOKENS = 32768
 _DEDUP_HINT = "\n\n[提示] 相同参数已连续调用 3 次以上，请尝试换思路或调整参数。"
 _TOOL_INTENT_NUDGE = (
     "You mentioned calling a tool but did not emit a tool_use block. "
