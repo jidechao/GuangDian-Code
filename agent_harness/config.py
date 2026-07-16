@@ -73,8 +73,8 @@ def _load_mcp_servers(workspace_root: str):
     config_path = os.path.join(workspace_root, ".agent_mcp.json")
     if not os.path.isfile(config_path):
         return None
-        with open(config_path, "r", encoding="utf-8-sig") as f:
-            config = json.load(f)
+    with open(config_path, "r", encoding="utf-8-sig") as f:
+        config = json.load(f)
     servers = config.get("mcpServers", {})
     if not servers:
         return None
