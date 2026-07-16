@@ -58,9 +58,7 @@ _BASE_IDENTITY = (
 
 
 def _base_identity_content(ctx) -> str:
-    from datetime import datetime
-    now = datetime.now()
-    return f"{_BASE_IDENTITY}\n\nCurrent time: {now:%Y-%m-%d %H:%M:%S} ({now.tzname() or 'local'})"
+    return _BASE_IDENTITY
 
 
 def _safety_rules_content(ctx) -> str:
@@ -101,3 +99,64 @@ register_section(
         condition_fn=_team_directory_condition,
     )
 )
+
+
+# ---------------------------------------------------------------------------
+# Current time — lowest priority so it sits at the end of the prompt.
+# Kept OUT of the cached stable prefix (changes every call).
+# ---------------------------------------------------------------------------
+
+def _current_time_content(ctx) -> str:
+    from datetime import datetime
+    now = datetime.now()
+    return f"Current time: {now:%Y-%m-%d %H:%M:%S} ({now.tzname() or 'local'})"
+
+
+register_section(PromptSection(
+    name="current_time",
+    content_fn=_current_time_content,
+    priority=5,
+))
+
+
+# ---------------------------------------------------------------------------
+# Cached system prompt: split stable prefix from volatile time block.
+# Anthropic prompt cache matches by prefix, so the stable text block carries
+# cache_control and the time block follows it without cache_control.
+# ---------------------------------------------------------------------------
+
+_TIME_SECTION = "current_time"
+
+
+def assemble_system_prompt_cached(ctx) -> list[dict]:
+    """Return system prompt as Anthropic text-block list with cache_control.
+
+    Two blocks:
+      1. All stable sections joined (identity, safety, team, skills, ...)
+         with cache_control: ephemeral — this prefix is cached across turns.
+      2. The current_time section — changes every call, no cache_control.
+    """
+    ordered = sorted(SECTIONS, key=lambda s: s.priority, reverse=True)
+    stable_parts: list[str] = []
+    time_parts: list[str] = []
+    for s in ordered:
+        if s.condition_fn is not None and not s.condition_fn(ctx):
+            continue
+        content = s.content_fn(ctx)
+        if not content:
+            continue
+        if s.name == _TIME_SECTION:
+            time_parts.append(content)
+        else:
+            stable_parts.append(content)
+
+    blocks: list[dict] = []
+    if stable_parts:
+        blocks.append({
+            "type": "text",
+            "text": "\n\n".join(stable_parts),
+            "cache_control": {"type": "ephemeral"},
+        })
+    if time_parts:
+        blocks.append({"type": "text", "text": "\n\n".join(time_parts)})
+    return blocks

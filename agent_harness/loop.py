@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from .hooks import trigger_hooks
 from .team_message import _format_team_message
 from .recovery import ToolExecutionError, call_model_with_fallback, execute_tool_with_recovery
-from .prompt import assemble_system_prompt
+from .prompt import assemble_system_prompt_cached
 from .tools import get_schemas, is_readonly
 
 from .compression import auto_compact, truncate_tool_result
@@ -251,7 +251,7 @@ def run_turn(ctx, messages, stream=False):
             ctx,
             on_event=on_event,
             max_tokens=MAX_TOKENS,
-            system=assemble_system_prompt(ctx),
+            system=assemble_system_prompt_cached(ctx),
             messages=messages,
             tools=tools,
         )

@@ -169,3 +169,52 @@ def test_skill_manifest_in_prompt_with_skills(tmp_path):
     prompt = assemble_system_prompt(ctx)
     assert "## Skill Manifest" in prompt
     assert "- demo: A demo skill" in prompt
+
+
+# -- current_time section + cached prompt (prompt cache support) -------------
+
+def test_current_time_in_assemble_system_prompt():
+    """assemble_system_prompt includes Current time at the end."""
+    ctx = SimpleNamespace(workspace_root="/tmp")
+    prompt = assemble_system_prompt(ctx)
+    assert "Current time:" in prompt
+
+
+def test_current_time_is_dynamic():
+    """Two calls produce different timestamps (proves it's not hardcoded)."""
+    import time as _time
+    ctx = SimpleNamespace(workspace_root="/tmp")
+    p1 = assemble_system_prompt(ctx)
+    _time.sleep(1.1)
+    p2 = assemble_system_prompt(ctx)
+    # Extract the time lines
+    t1 = [l for l in p1.split("\n") if "Current time:" in l][0]
+    t2 = [l for l in p2.split("\n") if "Current time:" in l][0]
+    assert t1 != t2, "timestamp should differ across calls"
+
+
+def test_cached_prompt_returns_blocks_with_cache_control():
+    """assemble_system_prompt_cached returns list of blocks; first has cache_control."""
+    from agent_harness.prompt import assemble_system_prompt_cached
+    ctx = SimpleNamespace(workspace_root="/tmp")
+    blocks = assemble_system_prompt_cached(ctx)
+    assert isinstance(blocks, list)
+    assert len(blocks) == 2, f"expected stable + time blocks, got {len(blocks)}"
+    # First block: stable prefix with cache_control
+    assert blocks[0]["type"] == "text"
+    assert "cache_control" in blocks[0]
+    assert blocks[0]["cache_control"]["type"] == "ephemeral"
+    assert "You are a helpful coding assistant" in blocks[0]["text"]
+    # Second block: time, no cache_control
+    assert blocks[1]["type"] == "text"
+    assert "cache_control" not in blocks[1]
+    assert "Current time:" in blocks[1]["text"]
+
+
+def test_cached_prompt_stable_block_excludes_time():
+    """The cached (first) block must NOT contain 'Current time'."""
+    from agent_harness.prompt import assemble_system_prompt_cached
+    ctx = SimpleNamespace(workspace_root="/tmp")
+    blocks = assemble_system_prompt_cached(ctx)
+    assert "Current time:" not in blocks[0]["text"]
+    assert "Current time:" in blocks[1]["text"]

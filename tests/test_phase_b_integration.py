@@ -103,7 +103,9 @@ def test_loop_uses_assembled_prompt(tmp_path):
     ctx.client = client
     run_turn(ctx, [{"role": "user", "content": "hi"}])
     system_arg = client.messages.create.call_args.kwargs["system"]
-    assert "helpful coding assistant" in system_arg
+    # system may be a list of text blocks (prompt cache format) or a string
+    system_text = " ".join(b["text"] for b in system_arg) if isinstance(system_arg, list) else system_arg
+    assert "helpful coding assistant" in system_text
     _reset_hooks()
 
 
