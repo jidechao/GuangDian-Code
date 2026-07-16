@@ -119,7 +119,7 @@ _TRUNCATE_LIMIT = 10000
 def _run_bash_sync(command: str, timeout: int, cwd: str) -> str:
     """Core synchronous bash execution, shared by foreground and background paths."""
     # TimeoutExpired bubbles up to recovery layer for classified retry.
-    timeout = min(timeout, 120)
+    timeout = min(timeout, 300)
     proc = subprocess.run(
         command,
         shell=True,
@@ -138,11 +138,11 @@ def _run_bash_sync(command: str, timeout: int, cwd: str) -> str:
 
 
 @tool(readonly=False)
-def bash(command: str, timeout: int = 120, background: bool = False, session_context=None) -> str:
+def bash(command: str, timeout: int = 30, background: bool = False, session_context=None) -> str:
     """Execute a shell command. cwd is locked to workspace_root.
 
-    Kills after timeout seconds. stdout+stderr combined; truncated to
-    10000 chars (head+tail) if exceeded. Timeout capped at 120s.
+    Kills after timeout seconds (default 30, max 300). stdout+stderr combined;
+    truncated to 10000 chars (head+tail) if exceeded.
     When background=True, the command runs on a daemon thread and a task_id
     is returned immediately without blocking the agent loop.
     """
