@@ -53,11 +53,9 @@ def assemble_system_prompt(ctx) -> str:
 # ---------------------------------------------------------------------------
 
 _BASE_IDENTITY = (
-    "You are a helpful AI assistant. You have a set of tools available to you.\n"
-    "Proactively use tools to answer questions, especially when the question involves\n"
-    "real-time information, current events, or anything beyond your training data.\n"
-    "If you don't know the answer, check whether a tool (e.g. web search, file reader,\n"
-    "MCP tools) can help before saying you don't know."
+    "You are a helpful AI assistant. Proactively use available tools to answer\n"
+    "questions, especially for real-time information or anything beyond your\n"
+    "training data. Always try a tool before saying \"I don't know\"."
 )
 
 
@@ -94,6 +92,67 @@ def _team_directory_content(ctx) -> str:
 
 
 register_section(PromptSection(name="base_identity", content_fn=_base_identity_content, priority=100))
+
+
+# ---------------------------------------------------------------------------
+# Tool Guide — dynamic usage hints generated from the live _REGISTRY.
+# Helps the model pick the right tool for the job. Cached as part of the
+# stable prefix (content only changes when tools are registered/unregistered).
+# ---------------------------------------------------------------------------
+
+_BUILTIN_GUIDE = {
+    "read_file": "read files in the workspace (supports max_lines to limit output)",
+    "glob": "find files by name/pattern under the workspace",
+    "grep": "search file contents by regex under the workspace",
+    "write_file": "create or overwrite a file",
+    "edit_file": "make a precise string replacement in an existing file",
+    "bash": "run a shell command in the workspace (NOT for dates or web fetching)",
+    "create_task": "create a tracked task in the TaskGraph",
+    "get_tasks": "list current tasks and their status",
+    "complete_task": "mark a task as completed",
+    "spawn_subagent": "dispatch an isolated Sub-Agent for a sub-task",
+    "add_teammate": "add a Team Member with its own worktree for parallel work",
+    "send_message_to_teammate": "send a structured message to another agent",
+    "load_skill": "load a skill's full SKILL.md content by name",
+}
+
+
+def _tool_guide_content(ctx) -> str:
+    """Generate tool usage hints from the live tool registry."""
+    from .tools import _REGISTRY
+
+    builtin_lines: list[str] = []
+    mcp_by_server: dict[str, list[str]] = {}
+    for name in _REGISTRY:
+        if name in _BUILTIN_GUIDE:
+            builtin_lines.append(f"- {name}: {_BUILTIN_GUIDE[name]}")
+        elif "__" in name:
+            server, tool = name.split("__", 1)
+            mcp_by_server.setdefault(server, []).append(tool)
+    lines = ["## Tool Guide"]
+    lines.append("")
+    lines.append("Choose the right tool for the task:")
+    lines.append("")
+    if builtin_lines:
+        lines.append("**Workspace tools** (files, code, commands):")
+        lines.extend(builtin_lines)
+        lines.append("")
+    if mcp_by_server:
+        lines.append("**External tools (MCP servers)** — for real-time info, web content,")
+        lines.append("APIs, and anything outside the workspace:")
+        for server, tools in sorted(mcp_by_server.items()):
+            lines.append(f"- {server}: {', '.join(tools)}")
+        lines.append("")
+        lines.append("Prefer external tools for current events, news, sports scores,")
+        lines.append("or any question your training data may not cover.")
+    return "\n".join(lines)
+
+
+register_section(PromptSection(
+    name="tool_guide",
+    content_fn=_tool_guide_content,
+    priority=95,
+))
 register_section(PromptSection(name="safety_rules", content_fn=_safety_rules_content, priority=90))
 register_section(
     PromptSection(
