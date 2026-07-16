@@ -58,7 +58,9 @@ _BASE_IDENTITY = (
 
 
 def _base_identity_content(ctx) -> str:
-    return _BASE_IDENTITY
+    from datetime import datetime
+    now = datetime.now()
+    return f"{_BASE_IDENTITY}\n\nCurrent time: {now:%Y-%m-%d %H:%M:%S} ({now.tzname() or 'local'})"
 
 
 def _safety_rules_content(ctx) -> str:
