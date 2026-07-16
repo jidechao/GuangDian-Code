@@ -128,7 +128,7 @@ def test_safety_rules_registered():
 
 def test_assembled_prompt_contains_base_identity():
     prompt = assemble_system_prompt(_ctx())
-    assert "helpful coding assistant" in prompt
+    assert "helpful AI assistant" in prompt
 
 
 def test_assembled_prompt_contains_safety_rules():
@@ -204,7 +204,7 @@ def test_cached_prompt_returns_blocks_with_cache_control():
     assert blocks[0]["type"] == "text"
     assert "cache_control" in blocks[0]
     assert blocks[0]["cache_control"]["type"] == "ephemeral"
-    assert "You are a helpful coding assistant" in blocks[0]["text"]
+    assert "You are a helpful AI assistant" in blocks[0]["text"]
     # Second block: time, no cache_control
     assert blocks[1]["type"] == "text"
     assert "cache_control" not in blocks[1]

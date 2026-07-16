@@ -53,7 +53,11 @@ def assemble_system_prompt(ctx) -> str:
 # ---------------------------------------------------------------------------
 
 _BASE_IDENTITY = (
-    "You are a helpful coding assistant. Use tools to read files when asked."
+    "You are a helpful AI assistant. You have a set of tools available to you.\n"
+    "Proactively use tools to answer questions, especially when the question involves\n"
+    "real-time information, current events, or anything beyond your training data.\n"
+    "If you don't know the answer, check whether a tool (e.g. web search, file reader,\n"
+    "MCP tools) can help before saying you don't know."
 )
 
 
