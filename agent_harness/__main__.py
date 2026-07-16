@@ -11,6 +11,7 @@ from . import task_graph  # noqa: F401  -- import side-effect: registers create_
 from . import cron  # noqa: F401  -- import side-effect: registers CronScheduler
 from . import team_message  # noqa: F401  -- import side-effect: registers send_message_to_teammate
 from . import team  # noqa: F401  -- import side-effect: registers add_teammate
+from . import skill_manifest  # noqa: F401  -- side-effect: registers load_skill tool + prompt section
 
 
 # -- /scheduler command -------------------------------------------------------
@@ -116,6 +117,8 @@ def _run_cron_mode(ctx):
     finally:
         from .hooks import trigger_hooks
         trigger_hooks("SessionEnd", messages=ctx.cron_scheduler.all_messages, session_context=ctx)
+        if ctx.mcp_pool:
+            ctx.mcp_pool.shutdown()
 
 
 def main():
@@ -166,8 +169,9 @@ def main():
     finally:
         from .hooks import trigger_hooks
         trigger_hooks("SessionEnd", messages=messages, session_context=ctx)
+        if ctx.mcp_pool:
+            ctx.mcp_pool.shutdown()
 
 
 if __name__ == "__main__":
     main()
-from . import skill_manifest  # noqa: F401  -- side-effect: registers load_skill tool + prompt section

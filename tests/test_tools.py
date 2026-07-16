@@ -183,3 +183,83 @@ def test_bash_cwd_locked(tmp_path):
     result = builtin.bash(command="cd", timeout=10, session_context=_ctx(tmp_path))
     # `cd` with no args on Windows prints current directory
     assert str(tmp_path).lower() in result.lower()
+
+
+# ---- register_external_tool (Phase E ticket 02) ----
+
+def test_register_external_tool_adds_to_registry():
+    """register_external_tool fills _REGISTRY with the same dict shape as @tool."""
+    from agent_harness.tools import register_external_tool, _REGISTRY
+
+    register_external_tool(
+        name="ext__my_tool",
+        schema={
+            "name": "ext__my_tool",
+            "description": "test external tool",
+            "input_schema": {"type": "object", "properties": {"x": {"type": "string"}}},
+        },
+        handler=lambda **kw: "ext-result",
+        readonly=False,
+    )
+    assert "ext__my_tool" in _REGISTRY
+    entry = _REGISTRY["ext__my_tool"]
+    assert entry["schema"]["name"] == "ext__my_tool"
+    assert entry["readonly"] is False
+    _REGISTRY.pop("ext__my_tool", None)
+
+
+def test_register_external_tool_get_schemas_includes_it():
+    """After registration, get_schemas includes the external tool."""
+    from agent_harness.tools import register_external_tool, get_schemas
+
+    register_external_tool(
+        name="ext__visible",
+        schema={"name": "ext__visible", "description": "d", "input_schema": {}},
+        handler=lambda **kw: "",
+        readonly=False,
+    )
+    names = [s["name"] for s in get_schemas()]
+    assert "ext__visible" in names
+    # Cleanup
+    from agent_harness.tools import _REGISTRY
+    _REGISTRY.pop("ext__visible", None)
+
+
+def test_register_external_tool_get_handler_works():
+    """get_handler returns the registered handler callable."""
+    from agent_harness.tools import register_external_tool, get_handler
+
+    register_external_tool(
+        name="ext__callable",
+        schema={"name": "ext__callable", "description": "", "input_schema": {}},
+        handler=lambda **kw: f"called with {kw}",
+        readonly=False,
+    )
+    handler = get_handler("ext__callable")
+    assert handler(foo="bar") == "called with {'foo': 'bar'}"
+    from agent_harness.tools import _REGISTRY
+    _REGISTRY.pop("ext__callable", None)
+
+
+def test_register_external_tool_is_readonly():
+    """is_readonly returns the registered readonly flag."""
+    from agent_harness.tools import register_external_tool, is_readonly
+
+    register_external_tool(
+        name="ext__ro",
+        schema={"name": "ext__ro", "description": "", "input_schema": {}},
+        handler=lambda **kw: "",
+        readonly=True,
+    )
+    assert is_readonly("ext__ro") is True
+
+    register_external_tool(
+        name="ext__rw",
+        schema={"name": "ext__rw", "description": "", "input_schema": {}},
+        handler=lambda **kw: "",
+        readonly=False,
+    )
+    assert is_readonly("ext__rw") is False
+    from agent_harness.tools import _REGISTRY
+    _REGISTRY.pop("ext__ro", None)
+    _REGISTRY.pop("ext__rw", None)

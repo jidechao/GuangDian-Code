@@ -12,6 +12,16 @@ _INJECTED = {"session_context"}
 _REGISTRY: dict[str, dict] = {}
 
 
+def register_external_tool(name: str, schema: dict, handler, readonly: bool) -> None:
+    """Register a non-@tool tool into _REGISTRY.
+
+    MCP tools use this entry point. Fills the same dict shape as @tool:
+    {handler, schema, readonly}. Once registered, the tool is fully
+    indistinguishable from a built-in tool in get_schemas/get_handler/is_readonly.
+    """
+    _REGISTRY[name] = {"handler": handler, "schema": schema, "readonly": readonly}
+
+
 def _type_to_schema(py_type) -> dict:
     origin = typing.get_origin(py_type)
     if origin in (list, tuple):
