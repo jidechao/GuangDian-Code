@@ -95,6 +95,39 @@ register_section(PromptSection(name="base_identity", content_fn=_base_identity_c
 
 
 # ---------------------------------------------------------------------------
+# Environment -- OS / shell / workspace info so the model generates correct
+# commands (e.g. cmd.exe syntax on Windows vs bash on Linux).
+# ---------------------------------------------------------------------------
+
+def _environment_content(ctx) -> str:
+    import platform
+    import sys
+    ws = getattr(ctx, "workspace_root", "unknown")
+    os_name = platform.system()
+    py = sys.executable
+    if os_name == "Windows":
+        shell = ("cmd.exe (Windows). Use Windows command syntax (dir, type, del). "
+                 "Avoid bash-only syntax ($(), backtick, single-quote wrapping). "
+                 "Use double quotes for quoted args, forward slashes for paths.")
+    else:
+        shell = "bash (Unix-like). Standard POSIX syntax applies."
+    return (
+        f"## Environment\n"
+        f"- OS: {os_name}\n"
+        f"- Shell: {shell}\n"
+        f"- Python: {py}\n"
+        f"- Workspace: {ws}"
+    )
+
+
+register_section(PromptSection(
+    name="environment",
+    content_fn=_environment_content,
+    priority=97,
+))
+
+
+# ---------------------------------------------------------------------------
 # Tool Guide — dynamic usage hints generated from the live _REGISTRY.
 # Helps the model pick the right tool for the job. Cached as part of the
 # stable prefix (content only changes when tools are registered/unregistered).
@@ -143,8 +176,11 @@ def _tool_guide_content(ctx) -> str:
         for server, tools in sorted(mcp_by_server.items()):
             lines.append(f"- {server}: {', '.join(tools)}")
         lines.append("")
-        lines.append("Prefer external tools for current events, news, sports scores,")
-        lines.append("or any question your training data may not cover.")
+        lines.append("For ANY question about current events, recent news, sports scores,")
+        lines.append("or anything beyond your training cutoff — you MUST call an external")
+        lines.append("tool before answering. Do NOT say \"I don't know\" or give outdated info")
+        lines.append("without first trying the relevant MCP tool. Check tool descriptions to")
+        lines.append("pick the right one for the task.")
     return "\n".join(lines)
 
 
