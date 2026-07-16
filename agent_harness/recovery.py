@@ -64,16 +64,36 @@ def execute_tool_with_recovery(tool_name, input_params, ctx, max_retries=2):
             raise ToolExecutionError(tool_name, str(exc), "unknown", retryable=True)
 
 
-def call_model_with_fallback(ctx, **kwargs):
+def call_model_with_fallback(ctx, on_event=None, **kwargs):
     """Call the primary model, switch to fallback_model on API failure.
+
+    When on_event is provided, uses streaming API and invokes on_event for
+    each stream event. Returns the final Message in both modes.
 
     Catches APIConnectionError and APIStatusError. If a fallback model is
     configured on ctx, retries with it; otherwise re-raises.
     """
     try:
+        if on_event:
+            return _stream_and_collect(ctx.client, ctx.model, on_event, **kwargs)
         return ctx.client.messages.create(model=ctx.model, **kwargs)
     except (APIConnectionError, APIStatusError):
         fallback = getattr(ctx, "fallback_model", "")
         if fallback:
+            if on_event:
+                return _stream_and_collect(ctx.client, fallback, on_event, **kwargs)
             return ctx.client.messages.create(model=fallback, **kwargs)
         raise
+
+
+def _stream_and_collect(client, model, on_event, **kwargs):
+    """Stream model events through on_event callback, return the final Message.
+
+    Uses messages.stream() (SSE), iterates raw events, then assembles the
+    complete Message via get_final_message() so downstream logic is identical
+    to the non-streaming path.
+    """
+    with client.messages.stream(model=model, **kwargs) as stream:
+        for event in stream:
+            on_event(event)
+        return stream.get_final_message()

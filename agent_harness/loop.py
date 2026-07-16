@@ -75,6 +75,15 @@ def _safe_print(text: str):
         print(text.encode(enc or "utf-8", "replace").decode(enc or "utf-8", "replace"))
 
 
+def _safe_print_inline(text: str):
+    """Print without newline (for streaming), tolerating encoding issues."""
+    try:
+        print(text, end="", flush=True)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", "") or "utf-8"
+        print(text.encode(enc, "replace").decode(enc, "replace"), end="", flush=True)
+
+
 def _track_dedup(block, ctx) -> bool:
     """Track call signatures in ctx.recent_calls (last 3). Returns True when
     the same signature appears 3+ times -- the model is stuck in a loop."""
@@ -160,9 +169,66 @@ def _has_tool_use_intent(content) -> bool:
     return False
 
 
-def run_turn(ctx, messages):
+def _make_stream_handler():
+    """Create a streaming event handler that prints to terminal in real-time.
+
+    Handles three content block types:
+    - text: streaming output (char by char)
+    - thinking: model's reasoning process (if the model emits thinking blocks)
+    - tool_use: announces the tool name + accumulated input params
+    """
+    block_type = None
+    tool_name = None
+    json_buf = ""
+
+    def handle(event):
+        nonlocal block_type, tool_name, json_buf
+        etype = getattr(event, "type", "")
+
+        if etype == "content_block_start":
+            block = getattr(event, "content_block", None)
+            block_type = getattr(block, "type", None) if block else None
+            if block_type == "tool_use":
+                tool_name = getattr(block, "name", "")
+                json_buf = ""
+            elif block_type == "thinking":
+                print("\n[思考] ", end="", flush=True)
+
+        elif etype == "content_block_delta":
+            delta = getattr(event, "delta", None)
+            if not delta:
+                return
+            dtype = getattr(delta, "type", "")
+            if dtype == "text_delta":
+                _safe_print_inline(getattr(delta, "text", ""))
+            elif dtype == "thinking_delta":
+                _safe_print_inline(getattr(delta, "thinking", ""))
+            elif dtype == "input_json_delta":
+                json_buf += getattr(delta, "partial_json", "")
+
+        elif etype == "content_block_stop":
+            if block_type == "tool_use":
+                print()
+                _safe_print(f"调用工具: {tool_name}")
+                if json_buf:
+                    try:
+                        parsed = json.loads(json_buf)
+                        _safe_print(f"  参数: {json.dumps(parsed, ensure_ascii=False)}")
+                    except (json.JSONDecodeError, ValueError):
+                        _safe_print(f"  参数: {json_buf}")
+            elif block_type == "thinking":
+                print()
+            block_type = None
+            tool_name = None
+            json_buf = ""
+
+    return handle
+
+
+def run_turn(ctx, messages, stream=False):
     """Run one user turn: call model, execute tools, feed back results, repeat
     until the model signals end_turn."""
+    on_event = _make_stream_handler() if stream else None
     trigger_hooks("UserPromptSubmit", messages=messages, session_context=ctx)
     tools = get_schemas()
     rounds = 0
@@ -183,6 +249,7 @@ def run_turn(ctx, messages):
         _inject_inbox(ctx, messages)
         resp = call_model_with_fallback(
             ctx,
+            on_event=on_event,
             max_tokens=MAX_TOKENS,
             system=assemble_system_prompt(ctx),
             messages=messages,
@@ -190,7 +257,8 @@ def run_turn(ctx, messages):
         )
 
         messages.append({"role": "assistant", "content": resp.content})
-        _print_text(resp.content)
+        if not on_event:
+            _print_text(resp.content)
 
         if resp.stop_reason == "end_turn":
             if intent_retries < _INTENT_MAX_RETRIES and _has_tool_use_intent(resp.content):
@@ -209,4 +277,10 @@ def run_turn(ctx, messages):
         results = [results_map[b.id] for b in tool_blocks]
         for r in results:
             r["content"] = truncate_tool_result(r["content"])
+        if on_event:
+            for b, r in zip(tool_blocks, results):
+                status = "[error]" if r.get("is_error") else "[ok]"
+                preview = r["content"][:120]
+                _safe_print(f"  {status} {b.name}: {preview}")
+            print()
         messages.append({"role": "user", "content": results})

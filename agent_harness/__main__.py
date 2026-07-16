@@ -2,6 +2,8 @@
 
 import sys
 
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 from .config import load_config
 from .loop import run_turn
 from .permissions import register as register_permissions
@@ -161,7 +163,7 @@ def main():
             turn_count += 1
 
             print()
-            run_turn(ctx, messages)
+            run_turn(ctx, messages, stream=True)
             print()
     except KeyboardInterrupt:
         print(f"\n\n[Interrupted] turns={turn_count}. Bye.")
