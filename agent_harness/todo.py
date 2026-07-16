@@ -34,9 +34,19 @@ class TodoManager:
     def write(self, new_todos: list[dict]) -> str:
         """Full replacement of the todo list.
 
+        Validates that each item is a dict with 'content' and 'status' keys.
         Validates in_progress constraint (at most one). On violation, returns
         an error message and does NOT update the list.
         """
+        if not isinstance(new_todos, list):
+            return "Error: todos must be a list of {content, status} objects."
+        for i, t in enumerate(new_todos):
+            if not isinstance(t, dict):
+                return (f"Error: todo item {i} is a {type(t).__name__}, not a dict. "
+                        f'Each item must be {{"content": str, "status": "pending"|"in_progress"|"completed"}}.')
+            if "content" not in t or "status" not in t:
+                return (f'Error: todo item {i} missing "content" or "status". '
+                        f'Expected {{"content": str, "status": "pending"|"in_progress"|"completed"}}.')
         in_progress = [t for t in new_todos if t.get("status") == "in_progress"]
         if len(in_progress) > 1:
             return "Error: only one todo can be 'in_progress' at a time."
