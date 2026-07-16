@@ -170,3 +170,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+from . import skill_manifest  # noqa: F401  -- side-effect: registers load_skill tool + prompt section

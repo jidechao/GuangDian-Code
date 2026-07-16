@@ -140,3 +140,32 @@ def test_base_identity_higher_priority_than_safety():
     bi = next(s for s in SECTIONS if s.name == "base_identity")
     sr = next(s for s in SECTIONS if s.name == "safety_rules")
     assert bi.priority > sr.priority
+
+
+# -- skill_manifest section (ticket 01) --------------------------------------
+
+def test_skill_manifest_section_registered():
+    names = [s.name for s in SECTIONS]
+    assert "skill_manifest" in names
+
+
+def test_skill_manifest_not_in_prompt_without_skills():
+    import agent_harness.skill_manifest  # noqa: F401 -- registers section
+    import tempfile
+    ctx = SimpleNamespace(workspace_root=tempfile.mkdtemp())
+    prompt = assemble_system_prompt(ctx)
+    assert "Skill Manifest" not in prompt
+
+
+def test_skill_manifest_in_prompt_with_skills(tmp_path):
+    import agent_harness.skill_manifest  # noqa: F401 -- registers section
+    skills_dir = tmp_path / ".agent_skills" / "demo"
+    skills_dir.mkdir(parents=True)
+    (skills_dir / "SKILL.md").write_text(
+        chr(45) * 3 + "\nname: demo\ndescription: A demo skill\n" + chr(45) * 3 + "\nBody",
+        encoding="utf-8",
+    )
+    ctx = SimpleNamespace(workspace_root=str(tmp_path))
+    prompt = assemble_system_prompt(ctx)
+    assert "## Skill Manifest" in prompt
+    assert "- demo: A demo skill" in prompt
