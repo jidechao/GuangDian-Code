@@ -18,7 +18,7 @@ from .tools import get_schemas, is_readonly
 
 from .compression import auto_compact, truncate_tool_result
 
-MAX_TOKENS = 4096
+MAX_TOKENS = 16384
 _DEDUP_HINT = "\n\n[提示] 相同参数已连续调用 3 次以上，请尝试换思路或调整参数。"
 _TOOL_INTENT_NUDGE = (
     "You mentioned calling a tool but did not emit a tool_use block. "
@@ -267,6 +267,12 @@ def run_turn(ctx, messages, stream=False):
                 continue
             trigger_hooks("Stop", rounds=rounds, session_context=ctx)
             return rounds
+
+        if resp.stop_reason == "max_tokens":
+            messages.append({"role": "user", "content":
+                "Your previous response was truncated due to max_tokens limit. "
+                "Please continue from where you left off."})
+            continue
 
         tool_blocks = [b for b in resp.content if getattr(b, "type", None) == "tool_use"]
         if not tool_blocks:
