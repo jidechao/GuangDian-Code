@@ -126,6 +126,8 @@ def _run_bash_sync(command: str, timeout: int, cwd: str) -> str:
         cwd=cwd,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
     )
     output = proc.stdout + proc.stderr

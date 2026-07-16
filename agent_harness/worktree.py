@@ -1,4 +1,4 @@
-"""WorktreeManager: per-task git worktree isolation (Phase D, level 17).
+﻿"""WorktreeManager: per-task git worktree isolation (Phase D, level 17).
 
 Each claimed task gets its own git worktree branched from main, so two tasks
 can never write to the same files. On success the branch merges back into
@@ -32,6 +32,8 @@ class WorktreeManager:
             ["git", "-C", self.repo_path, *args],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         if proc.returncode != 0:
             raise subprocess.CalledProcessError(
@@ -78,12 +80,12 @@ class WorktreeManager:
                 detail = exc.stderr or exc.stdout or str(exc)
                 return f"Merge conflict in {branch}. Worktree preserved at {wt_path}.\n{detail}"
             self._remove_worktree(wt_path)
-            self._git("branch", "-D", branch)
+            self._delete_branch(branch)
             return f"Merged {branch} into main and cleaned up worktree."
 
         # Failure path: just tear down, no merge.
         self._remove_worktree(wt_path)
-        self._git("branch", "-D", branch)
+        self._delete_branch(branch)
         return f"Cleaned up worktree for {branch} (no merge)."
 
     def _remove_worktree(self, wt_path: str) -> None:
@@ -92,6 +94,14 @@ class WorktreeManager:
             self._git("worktree", "remove", "--force", wt_path)
         except subprocess.CalledProcessError:
             # Already removed or never existed -- not an error during cleanup.
+            pass
+
+    def _delete_branch(self, branch: str) -> None:
+        """Delete a branch, tolerating its absence."""
+        try:
+            self._git("branch", "-D", branch)
+        except subprocess.CalledProcessError:
+            # Branch already deleted or doesn't exist -- not fatal after merge.
             pass
 
     def _abort_merge(self) -> None:
