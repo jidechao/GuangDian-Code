@@ -6,3 +6,4 @@ __pycache__/
 .scratch/
 .agent_tasks.db
 .agent_cron.json
+.agent_mcp.json
