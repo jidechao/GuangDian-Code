@@ -22,6 +22,22 @@ def _ctx(tmp_path):
     )
 
 
+def _mock_stream_resps(client, responses):
+    """Configure MagicMock client so messages.stream yields each response
+    in sequence via get_final_message(). Needed because run_turn uses
+    streaming when max_tokens > 21000."""
+    cms = []
+    for resp in responses:
+        stream_obj = MagicMock()
+        stream_obj.__iter__ = MagicMock(return_value=iter([]))
+        stream_obj.get_final_message = MagicMock(return_value=resp)
+        cm = MagicMock()
+        cm.__enter__ = MagicMock(return_value=stream_obj)
+        cm.__exit__ = MagicMock(return_value=False)
+        cms.append(cm)
+    client.messages.stream.side_effect = cms
+
+
 # ---------------------------------------------------------------------------
 # Dedup detection
 # ---------------------------------------------------------------------------
@@ -85,6 +101,7 @@ def test_stop_reason_fallback_continues_loop(tmp_path):
         stop_reason="end_turn",
     )
     ctx.client.messages.create.side_effect = [resp1, resp2]
+    _mock_stream_resps(ctx.client, [resp1, resp2])
 
     messages = [{"role": "user", "content": "读取 AGENTS.md 并总结"}]
     rounds = run_turn(ctx, messages)
@@ -103,6 +120,7 @@ def test_stop_reason_fallback_exits_when_no_intent(tmp_path):
         stop_reason="end_turn",
     )
     ctx.client.messages.create.side_effect = [resp1]
+    _mock_stream_resps(ctx.client, [resp1])
 
     messages = [{"role": "user", "content": "总结"}]
     rounds = run_turn(ctx, messages)

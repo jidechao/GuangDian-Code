@@ -34,6 +34,11 @@ def _ctx(tmp_path):
         agent_id="main",
     )
 
+def _live_workers() -> set:
+    """Names of currently-live worker-* daemon threads."""
+    return {t.name for t in threading.enumerate() if t.name.startswith("worker-")}
+
+
 
 def _resp(blocks, stop_reason="end_turn"):
     return SimpleNamespace(content=blocks, stop_reason=stop_reason)
@@ -81,8 +86,9 @@ def test_add_teammate_registered_as_non_readonly():
 def test_add_teammate_creates_inbox(tmp_path):
     _reset_hooks()
     ctx = _ctx(tmp_path)
-    handler = get_handler("add_teammate")
-    result = handler(role="tester", session_context=ctx)
+    with patch.object(team_mod, "_drain_loop"):
+        handler = get_handler("add_teammate")
+        result = handler(role="tester", session_context=ctx)
     assert "Created" in result
     inbox_files = list((tmp_path / ".agent_inboxes").glob("*.jsonl"))
     assert any("tester" in f.name for f in inbox_files)
@@ -92,8 +98,10 @@ def test_add_teammate_creates_inbox(tmp_path):
 def test_add_teammate_registers_in_directory(tmp_path):
     _reset_hooks()
     ctx = _ctx(tmp_path)
-    handler = get_handler("add_teammate")
-    handler(role="reviewer", session_context=ctx)
+    with patch.object(team_mod, "_drain_loop"):
+        with patch.object(team_mod, "_drain_loop"):
+            handler = get_handler("add_teammate")
+            handler(role="reviewer", session_context=ctx)
     members = ctx.message_bus.list_members()
     assert any("reviewer" in aid for aid in members)
     _reset_hooks()
@@ -102,8 +110,9 @@ def test_add_teammate_registers_in_directory(tmp_path):
 def test_add_teammate_agent_id_is_slug(tmp_path):
     _reset_hooks()
     ctx = _ctx(tmp_path)
-    handler = get_handler("add_teammate")
-    result = handler(role="Code Reviewer", session_context=ctx)
+    with patch.object(team_mod, "_drain_loop"):
+        handler = get_handler("add_teammate")
+        result = handler(role="Code Reviewer", session_context=ctx)
     assert "code-reviewer" in result
     _reset_hooks()
 
@@ -111,8 +120,9 @@ def test_add_teammate_agent_id_is_slug(tmp_path):
 def test_add_teammate_sends_initial_task_message(tmp_path):
     _reset_hooks()
     ctx = _ctx(tmp_path)
-    handler = get_handler("add_teammate")
-    result = handler(role="worker", initial_task="fix the bug", session_context=ctx)
+    with patch.object(team_mod, "_drain_loop"):
+        handler = get_handler("add_teammate")
+        result = handler(role="worker", initial_task="fix the bug", session_context=ctx)
     agent_id = result.split()[3]  # "Created team member <id> ..."
     msgs = ctx.message_bus.read_unread(agent_id)
     assert len(msgs) == 1
@@ -130,15 +140,17 @@ def test_add_teammate_starts_daemon_thread(tmp_path):
     def blocking_drain(*args, **kwargs):
         block_event.wait(timeout=5)
 
+    before = _live_workers()
     with patch.object(team_mod, "_drain_loop", blocking_drain):
         handler = get_handler("add_teammate")
         handler(role="blocker", session_context=ctx)
         time.sleep(0.1)
-        workers = [t for t in threading.enumerate() if t.name.startswith("worker-")]
-        assert len(workers) == 1
-        assert workers[0].daemon is True
+        new_workers = _live_workers() - before
+        assert len(new_workers) == 1
+        t = next(t for t in threading.enumerate() if t.name in new_workers)
+        assert t.daemon is True
         block_event.set()
-        workers[0].join(timeout=5)
+        t.join(timeout=5)
     _reset_hooks()
 
 
@@ -146,8 +158,9 @@ def test_add_teammate_no_message_bus_returns_error(tmp_path):
     _reset_hooks()
     ctx = _ctx(tmp_path)
     ctx.message_bus = None
-    handler = get_handler("add_teammate")
-    result = handler(role="tester", session_context=ctx)
+    with patch.object(team_mod, "_drain_loop"):
+        handler = get_handler("add_teammate")
+        result = handler(role="tester", session_context=ctx)
     assert "Error" in result
     _reset_hooks()
 

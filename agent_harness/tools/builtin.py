@@ -7,6 +7,8 @@ import subprocess
 import uuid
 
 from . import tool
+from .._encoding import decode_bytes_auto, read_text_auto
+
 
 def _resolve_path(path: str, session_context) -> str:
     """Resolve a tool path relative to workspace_root."""
@@ -21,13 +23,14 @@ def read_file(path: str, max_lines: int = 0, session_context=None) -> str:
     """Read file contents. Path is relative to workspace_root or absolute.
 
     Set max_lines to limit output to the first N lines (0 = all).
+    Do not use to search file contents (use grep instead) or to find files by name (use glob).
     """
     full = _resolve_path(path, session_context)
-    with open(full, "r", encoding="utf-8") as f:
-        if max_lines > 0:
-            lines = [next(f, None) for _ in range(max_lines)]
-            return "".join(l for l in lines if l is not None)
-        return f.read()
+    content = read_text_auto(full)
+    if max_lines > 0:
+        lines = content.splitlines(keepends=True)[:max_lines]
+        return "".join(lines)
+    return content
 
 
 @tool(readonly=True)
@@ -35,6 +38,7 @@ def glob(pattern: str, session_context=None) -> str:
     """List files matching a glob pattern under workspace_root.
 
     Returns one relative path per line. Use ** for recursive matching.
+    Do not use to search file contents (use grep instead).
     """
     root = session_context.workspace_root
     matches = _glob.glob(os.path.join(root, pattern), recursive=True)
@@ -42,7 +46,7 @@ def glob(pattern: str, session_context=None) -> str:
     return "\n".join(rel)
 
 
-# ponytail: walks entire tree every call — fine for agent-scale repos, add
+# ponytail: walks entire tree every call -- fine for agent-scale repos, add
 # directory pruning (ripgrep) if multi-million-file monorepos become a target.
 _SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules", ".mypy_cache"}
 
@@ -53,6 +57,7 @@ def grep(pattern: str, max_results: int = 50, session_context=None) -> str:
 
     Returns matching lines as 'relative/path:line_num:line'. Stops after
     max_results matches.
+    Do not use if you already know the exact file path (use read_file instead).
     """
     root = session_context.workspace_root
     regex = re.compile(pattern)
@@ -63,14 +68,14 @@ def grep(pattern: str, max_results: int = 50, session_context=None) -> str:
         for fname in filenames:
             fpath = os.path.join(dirpath, fname)
             try:
-                with open(fpath, "r", encoding="utf-8", errors="strict") as f:
-                    for lineno, line in enumerate(f, 1):
-                        if regex.search(line):
-                            rel = os.path.relpath(fpath, root)
-                            hits.append(f"{rel}:{lineno}:{line.rstrip()}")
-                            if len(hits) >= max_results:
-                                return "\n".join(hits)
-            except (UnicodeDecodeError, OSError):
+                content = read_text_auto(fpath)
+                for lineno, line in enumerate(content.splitlines(), 1):
+                    if regex.search(line):
+                        rel = os.path.relpath(fpath, root)
+                        hits.append(f"{rel}:{lineno}:{line.rstrip()}")
+                        if len(hits) >= max_results:
+                            return "\n".join(hits)
+            except OSError:
                 continue
 
     return "\n".join(hits)
@@ -95,8 +100,7 @@ def edit_file(path: str, old_string: str, new_string: str, session_context=None)
     failures on the same file, suggests using write_file instead.
     """
     full = _resolve_path(path, session_context)
-    with open(full, "r", encoding="utf-8") as f:
-        content = f.read()
+    content = read_text_auto(full)
 
     count = content.count(old_string)
     if count != 1:
@@ -125,12 +129,10 @@ def _run_bash_sync(command: str, timeout: int, cwd: str) -> str:
         shell=True,
         cwd=cwd,
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         timeout=timeout,
     )
-    output = proc.stdout + proc.stderr
+    raw = (proc.stdout or b"") + (proc.stderr or b"")
+    output = decode_bytes_auto(raw)
     if len(output) > _TRUNCATE_LIMIT:
         half = _TRUNCATE_LIMIT // 2
         output = output[:half] + "\n... [truncated] ...\n" + output[-half:]
@@ -143,6 +145,7 @@ def bash(command: str, timeout: int = 30, background: bool = False, session_cont
 
     Kills after timeout seconds (default 30, max 300). stdout+stderr combined;
     truncated to 10000 chars (head+tail) if exceeded.
+    Do not use for getting the current date/time (check the system prompt) or fetching web content (use MCP tools).
     When background=True, the command runs on a daemon thread and a task_id
     is returned immediately without blocking the agent loop.
     """

@@ -15,6 +15,9 @@ from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport, StdioTransport
 
 from .tools import register_external_tool
+from .tools import validate_tool_input
+
+
 
 
 class MCPToolPool:
@@ -122,10 +125,20 @@ class MCPToolPool:
     def _make_handler(self, server_name: str, tool_name: str):
         """Create a sync closure that calls the MCP tool via the loop thread."""
         client = self._clients[server_name]
+        namespaced_name = f"{server_name}__{tool_name}"
 
         def handler(**kwargs):
             session_context = kwargs.pop("session_context", None)
-            result = self._submit(client.call_tool(tool_name, kwargs))
+            err = validate_tool_input(namespaced_name, kwargs)
+            if err:
+                return f"Error: {err}"
+            try:
+                result = self._submit(client.call_tool(tool_name, kwargs))
+            except Exception as exc:
+                # Return the server's error to the model as-is so it can
+                # adjust; do not let it bubble up to recovery's catch-all
+                # (which would waste a retry on a non-transient failure).
+                return f"[MCP tool error] {exc}"
             return _format_tool_result(result)
 
         return handler

@@ -7,3 +7,15 @@ __pycache__/
 .agent_tasks.db
 .agent_cron.json
 .agent_mcp.json
+
+.agent_memory.db
+.agent_skills/
+.agent_inboxes/
+.omc/
+*.mhtml
+saas-architecture.html
+code-audit-report.md
+_article_text.txt
+diff_review.txt
+plan.txt
+cleanup.bat

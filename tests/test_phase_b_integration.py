@@ -40,6 +40,25 @@ def _resp(blocks, stop_reason="end_turn"):
 
 # -- auto_compact fires each round -------------------------------------------------
 
+
+def _mock_stream_cm(resp):
+    """Create a MagicMock that simulates messages.stream() context manager."""
+    stream_obj = MagicMock()
+    stream_obj.__iter__ = MagicMock(return_value=iter([]))
+    stream_obj.get_final_message = MagicMock(return_value=resp)
+    cm = MagicMock()
+    cm.__enter__ = MagicMock(return_value=stream_obj)
+    cm.__exit__ = MagicMock(return_value=False)
+    return cm
+
+
+def _setup_stream_mock(client, responses):
+    """Set up messages.stream to return responses in sequence."""
+    if isinstance(responses, list):
+        client.messages.stream.side_effect = [_mock_stream_cm(r) for r in responses]
+    else:
+        client.messages.stream.return_value = _mock_stream_cm(responses)
+
 def test_auto_compact_runs_each_round(tmp_path):
     """auto_compact is called once per model-call round inside run_turn."""
     _reset_hooks()
@@ -47,7 +66,7 @@ def test_auto_compact_runs_each_round(tmp_path):
     resp1 = _resp([_tool_use("read_file", {"path": "f.txt"})], stop_reason="tool_use")
     resp2 = _resp([_text("Done.")])
     client = MagicMock()
-    client.messages.create.side_effect = [resp1, resp2]
+    _setup_stream_mock(client, [resp1, resp2])
     ctx = _ctx(tmp_path)
     ctx.client = client
 
@@ -75,11 +94,11 @@ def test_truncated_tool_result_in_messages(tmp_path):
     resp1 = _resp([_tool_use("read_file", {"path": "big.txt"})], stop_reason="tool_use")
     resp2 = _resp([_text("Summarized.")])
     client = MagicMock()
-    client.messages.create.side_effect = [resp1, resp2]
+    _setup_stream_mock(client, [resp1, resp2])
     ctx = _ctx(tmp_path)
     ctx.client = client
     run_turn(ctx, [{"role": "user", "content": "read big.txt"}])
-    second_call_msgs = client.messages.create.call_args_list[1].kwargs["messages"]
+    second_call_msgs = client.messages.stream.call_args_list[1].kwargs["messages"]
     tool_result_msgs = [
         m for m in second_call_msgs
         if m.get("role") == "user" and isinstance(m.get("content"), list)
@@ -98,11 +117,11 @@ def test_loop_uses_assembled_prompt(tmp_path):
     model, not a hardcoded constant."""
     _reset_hooks()
     client = MagicMock()
-    client.messages.create.return_value = _resp([_text("reply")])
+    _setup_stream_mock(client, _resp([_text("reply")]))
     ctx = _ctx(tmp_path)
     ctx.client = client
     run_turn(ctx, [{"role": "user", "content": "hi"}])
-    system_arg = client.messages.create.call_args.kwargs["system"]
+    system_arg = client.messages.stream.call_args.kwargs["system"]
     # system may be a list of text blocks (prompt cache format) or a string
     system_text = " ".join(b["text"] for b in system_arg) if isinstance(system_arg, list) else system_arg
     assert "helpful AI assistant" in system_text

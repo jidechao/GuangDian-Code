@@ -110,6 +110,25 @@ def _isolate():
 # 1. Skill manifest conditional injection
 # --------------------------------------------------------------------------- #
 
+
+def _mock_stream_cm(resp):
+    """Create a MagicMock that simulates messages.stream() context manager."""
+    stream_obj = MagicMock()
+    stream_obj.__iter__ = MagicMock(return_value=iter([]))
+    stream_obj.get_final_message = MagicMock(return_value=resp)
+    cm = MagicMock()
+    cm.__enter__ = MagicMock(return_value=stream_obj)
+    cm.__exit__ = MagicMock(return_value=False)
+    return cm
+
+
+def _setup_stream_mock(client, responses):
+    """Set up messages.stream to return responses in sequence."""
+    if isinstance(responses, list):
+        client.messages.stream.side_effect = [_mock_stream_cm(r) for r in responses]
+    else:
+        client.messages.stream.return_value = _mock_stream_cm(responses)
+
 def test_skill_manifest_present_when_skills_exist(tmp_path):
     """When .agent_skills/*/SKILL.md exists, assemble_system_prompt includes
     the Skill Manifest section."""
@@ -144,15 +163,15 @@ def test_mcp_tool_dispatched_via_loop(tmp_path):
     pool.register_server("greet", _make_greet_server())
 
     ctx = _ctx(tmp_path)
-    ctx.client.messages.create.side_effect = [
+    _setup_stream_mock(ctx.client, [
         _resp([_tool_use("greet__greet", "t1", {"name": "World"})], stop_reason="tool_use"),
         _resp([_text("done")], stop_reason="end_turn"),
-    ]
+    ])
 
     run_turn(ctx, [{"role": "user", "content": "greet World"}])
 
-    assert ctx.client.messages.create.call_count == 2
-    second_call_msgs = ctx.client.messages.create.call_args_list[1].kwargs["messages"]
+    assert ctx.client.messages.stream.call_count == 2
+    second_call_msgs = ctx.client.messages.stream.call_args_list[1].kwargs["messages"]
     tool_results = [
         m for m in second_call_msgs
         if m.get("role") == "user" and isinstance(m.get("content"), list)
@@ -197,15 +216,15 @@ def test_mcp_tool_blacklist_intercepted(tmp_path):
     pool.register_server("db", _make_db_server())
 
     ctx = _ctx(tmp_path)
-    ctx.client.messages.create.side_effect = [
+    _setup_stream_mock(ctx.client, [
         _resp([_tool_use("db__execute_sql", "t1", {"query": "DROP TABLE users"})],
               stop_reason="tool_use"),
         _resp([_text("ok")], stop_reason="end_turn"),
-    ]
+    ])
 
     run_turn(ctx, [{"role": "user", "content": "drop users table"}])
 
-    second_call_msgs = ctx.client.messages.create.call_args_list[1].kwargs["messages"]
+    second_call_msgs = ctx.client.messages.stream.call_args_list[1].kwargs["messages"]
     tool_results = [
         m for m in second_call_msgs
         if m.get("role") == "user" and isinstance(m.get("content"), list)

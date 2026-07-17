@@ -4,6 +4,14 @@ import sys
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
+# Enable ANSI escape processing on legacy Windows consoles (cmd.exe).
+# Windows Terminal / VS Code terminals handle this natively; no-op there.
+import ctypes
+import platform
+if platform.system() == "Windows":
+    _k = ctypes.windll.kernel32
+    _k.SetConsoleMode(_k.GetStdHandle(-11), 7)
+
 from .config import load_config
 from .loop import run_turn
 from .permissions import register as register_permissions
@@ -14,6 +22,9 @@ from . import cron  # noqa: F401  -- import side-effect: registers CronScheduler
 from . import team_message  # noqa: F401  -- import side-effect: registers send_message_to_teammate
 from . import team  # noqa: F401  -- import side-effect: registers add_teammate
 from . import skill_manifest  # noqa: F401  -- side-effect: registers load_skill tool + prompt section
+
+_PRODUCT = "GuangDian Code"
+_VERSION = "1.1"
 
 
 # -- /scheduler command -------------------------------------------------------
@@ -106,7 +117,6 @@ def _run_cron_mode(ctx):
     (permissions, recovery, compression all apply). Ctrl+C exits.
     """
     print(f"Agent Harness [cron mode] | model={ctx.model} | workspace={ctx.workspace_root}")
-    print("Ctrl+C to exit.\n")
     try:
         ctx.cron_scheduler.scheduler_loop(
             run_turn_fn=run_turn,
@@ -118,9 +128,112 @@ def _run_cron_mode(ctx):
         sys.exit(0)
     finally:
         from .hooks import trigger_hooks
-        trigger_hooks("SessionEnd", messages=ctx.cron_scheduler.all_messages, session_context=ctx)
+        trigger_hooks("SessionEnd", messages=ctx.cron_scheduler._all_messages, session_context=ctx)
         if ctx.mcp_pool:
             ctx.mcp_pool.shutdown()
+
+
+
+
+# -- Welcome screen -----------------------------------------------------------
+
+_BLUE = "\033[34m"
+_RESET = "\033[0m"
+
+
+def _terminal_width():
+    import shutil
+    return max(min(shutil.get_terminal_size().columns, 120), 80)
+
+
+def _separator(width=None):
+    """Print a horizontal separator line in blue."""
+    if width is None:
+        width = _terminal_width()
+    line = "\u2500" * width
+    print(f"{_BLUE}{line}{_RESET}")
+
+
+def _read_user_input():
+    """Read user input with blue separator lines above and below."""
+    width = _terminal_width()
+    _separator(width)
+    result = input(f"{_BLUE}\u276f{_RESET} ")
+    _separator(width)
+    return result.strip()
+
+
+def _print_welcome(ctx):
+    """Print a blue-bordered welcome box with logo, tips, and stats."""
+    from .tools import _REGISTRY
+    from .skill_manifest import SkillManifest
+
+    box_w = _terminal_width()
+
+    builtin_n = sum(1 for n in _REGISTRY if "__" not in n)
+    mcp_names = [n for n in _REGISTRY if "__" in n]
+    mcp_srvs = sorted(set(n.split("__")[0] for n in mcp_names))
+    skills = SkillManifest(ctx.workspace_root).list_skills()
+
+    # --- Left column: centered squirrel + welcome ---
+    squirrel = [
+        "         (\\__/)         ",
+        "        ( > o < )        ",
+        "        / > w  \\       ",
+        "       (_/    \\_)       ",
+    ]
+    left_raw = squirrel + ["", "Welcome back!", "", ctx.model, ctx.workspace_root]
+
+    # Center each line within the left column width
+    left_w = int(box_w * 0.6)
+    left = []
+    for line in left_raw:
+        pad = max((left_w - len(line)) // 2, 0)
+        left.append(" " * pad + line)
+
+    # --- Right column: tips + stats ---
+    right_w = box_w - left_w - 7
+    sep_len = min(right_w - 2, 40)
+    right = [
+        "Tips for getting started",
+        "  /scheduler  manage cron jobs",
+        "  Ctrl+C      exit",
+        "\u2500" * sep_len,
+        "Environment",
+        f"  Builtin Tools: {builtin_n}",
+    ]
+    if mcp_srvs:
+        right.append(f"  MCP Servers: {len(mcp_srvs)} ({len(mcp_names)} tools)")
+        for s in mcp_srvs[:3]:
+            right.append(f"    \u2022 {s}")
+    else:
+        pool = getattr(ctx, "mcp_pool", None)
+        if pool and getattr(pool, "_clients", None):
+            right.append(f"  MCP Servers: {len(pool._clients)} connected")
+        else:
+            right.append("  MCP Servers: none")
+    right.append(f"  Skills: {len(skills)} loaded")
+
+    max_h = max(len(left), len(right))
+    left += [""] * (max_h - len(left))
+    right += [""] * (max_h - len(right))
+
+    title = f" {_PRODUCT} v{_VERSION} "
+    top_line = "\u2500" * (box_w - len(title) - 4)
+    top = f"{_BLUE}\u256d\u2500\u2500{_RESET}{title}{_BLUE}{top_line}\u256e{_RESET}"
+    rows = [
+        f"{_BLUE}\u2502{_RESET} {l:<{left_w}} {_BLUE}\u2502{_RESET} {r:<{right_w}} {_BLUE}\u2502{_RESET}"
+        for l, r in zip(left, right)
+    ]
+    bot_line = "\u2500" * (box_w - 2)
+    bottom = f"{_BLUE}\u2570{bot_line}\u256f{_RESET}"
+
+    print()
+    print(top)
+    for row in rows:
+        print(row)
+    print(bottom)
+    print()
 
 
 def main():
@@ -142,13 +255,12 @@ def main():
     messages: list = []
     turn_count = 0
 
-    print(f"Agent Harness | model={ctx.model} | workspace={ctx.workspace_root}")
-    print("Ctrl+C to exit.\n")
+    _print_welcome(ctx)
 
     try:
         while True:
             try:
-                user_input = input("you > ").strip()
+                user_input = _read_user_input()
             except EOFError:
                 break
             if not user_input:

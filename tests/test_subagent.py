@@ -262,3 +262,104 @@ def test_spawn_subagent_tool_calls_run_subagent(tmp_path):
     result = handler(task="do something", session_context=ctx)
     assert "sub conclusion" in str(result)
     _reset_hooks()
+
+
+# -- max_tokens continuation ---------------------------------------------------
+
+def test_subagent_max_tokens_continuation(tmp_path):
+    """stop_reason=max_tokens should append a continuation prompt, not exit."""
+    _reset_hooks()
+    resp1 = _resp([_text("partial answer")], stop_reason="max_tokens")
+    resp2 = _resp([_text(" complete")])
+    client = MagicMock()
+    client.messages.create.side_effect = [resp1, resp2]
+    ctx = _ctx(tmp_path)
+    ctx.client = client
+
+    result = subagent_mod._run_subagent(ctx, "long task")
+    assert "complete" in result
+    assert client.messages.create.call_count == 2
+    _reset_hooks()
+
+
+# -- model fallback ------------------------------------------------------------
+
+def test_subagent_model_fallback(tmp_path):
+    """When primary model raises APIConnectionError, fallback model is used."""
+    from anthropic import APIConnectionError
+
+    _reset_hooks()
+    client = MagicMock()
+    resp_ok = _resp([_text("fallback result")])
+
+    # Wrap so create() raises on first call (primary), succeeds on second (fallback)
+    call_count = [0]
+
+    def mock_create(**kwargs):
+        call_count[0] += 1
+        if call_count[0] == 1:
+            raise APIConnectionError(request=MagicMock())
+        return resp_ok
+
+    client.messages.create.side_effect = mock_create
+    ctx = _ctx(tmp_path)
+    ctx.client = client
+    ctx.fallback_model = "MiniMax-M2.7"
+
+    result = subagent_mod._run_subagent(ctx, "task")
+    assert "fallback result" in result
+    _reset_hooks()
+
+
+# -- dedup detection -----------------------------------------------------------
+
+def test_subagent_dedup_detection(tmp_path):
+    """Three identical tool calls should trigger the dedup hint."""
+    _reset_hooks()
+    resp_tool = _resp(
+        [_tool_use("read_file", {"path": "same.txt"})],
+        stop_reason="tool_use",
+    )
+    resp_done = _resp([_text("done")])
+    client = MagicMock()
+    # 3 tool calls + 1 conclusion = 4 responses
+    client.messages.create.side_effect = [resp_tool, resp_tool, resp_tool, resp_done]
+    ctx = _ctx(tmp_path)
+    ctx.client = client
+
+    subagent_mod._run_subagent(ctx, "read same file 3 times")
+
+    # Check that at least one tool_result contains the dedup hint
+    all_messages = []
+    for call in client.messages.create.call_args_list:
+        all_messages.extend(call.kwargs.get("messages", []))
+    dedup_found = any(
+        "提示" in str(m.get("content", ""))
+        for m in all_messages
+    )
+    assert dedup_found, "Expected dedup hint after 3 identical calls"
+    _reset_hooks()
+
+
+# -- intent detection ----------------------------------------------------------
+
+def test_subagent_intent_detection(tmp_path):
+    """stop_reason=end_turn but text mentions calling a tool -> nudge."""
+    _reset_hooks()
+    resp1 = _resp([_text("I will now call read_file")], stop_reason="end_turn")
+    resp2 = _resp([_text("Actually done")], stop_reason="end_turn")
+    client = MagicMock()
+    client.messages.create.side_effect = [resp1, resp2]
+    ctx = _ctx(tmp_path)
+    ctx.client = client
+
+    result = subagent_mod._run_subagent(ctx, "task")
+    assert "Actually done" in result
+    assert client.messages.create.call_count == 2
+    _reset_hooks()
+
+
+# -- MAX_TOKENS value ----------------------------------------------------------
+
+def test_subagent_max_tokens_is_16384():
+    assert subagent_mod.MAX_TOKENS == 16384

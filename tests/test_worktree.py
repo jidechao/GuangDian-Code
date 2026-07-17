@@ -169,3 +169,38 @@ def test_custom_worktree_base(tmp_path):
     wt_path = wm.create_worktree("task_x")
     norm = wt_path.replace("\\", "/")
     assert "/wt/" in norm
+
+
+# === BUG-2 regression: worktree works on non-main default branch ===
+
+def _init_repo_master(path) -> None:
+    """Create a git repo whose default branch is 'master' (not 'main')."""
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"}
+    subprocess.run(["git", "init", "-b", "master", str(path)], check=True, capture_output=True, env=env)
+    subprocess.run(["git", "-C", str(path), "config", "user.email", "test@example.com"], check=True, env=env)
+    subprocess.run(["git", "-C", str(path), "config", "user.name", "Test"], check=True, env=env)
+    (path / "README.md").write_text("hello\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(path), "add", "."], check=True, env=env)
+    subprocess.run(["git", "-C", str(path), "commit", "-m", "init"], check=True, capture_output=True, env=env)
+
+def test_worktree_detects_master_branch(tmp_path):
+    """WorktreeManager should detect and use 'master' when that is the
+    repo's default branch instead of 'main' (BUG-2)."""
+    repo = tmp_path / "repo_master"
+    repo.mkdir()
+    _init_repo_master(repo)
+    wm = WorktreeManager(str(repo))
+    assert wm.main_branch == "master"
+
+    wt_path = wm.create_worktree("task_mm")
+    assert os.path.isdir(wt_path)
+    assert os.path.exists(os.path.join(wt_path, "README.md"))
+
+    # Make a change in the worktree, commit, then merge back
+    with open(os.path.join(wt_path, "file.txt"), "w") as f:
+        f.write("content")
+    subprocess.run(["git", "-C", wt_path, "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", wt_path, "commit", "-m", "work"], check=True, capture_output=True)
+    result = wm.cleanup_worktree("task_mm", merge_back=True)
+    assert "merge" in result.lower()
+    assert "task-task_mm" not in _branches(repo)

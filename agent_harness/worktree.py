@@ -1,4 +1,4 @@
-﻿"""WorktreeManager: per-task git worktree isolation (Phase D, level 17).
+"""WorktreeManager: per-task git worktree isolation (Phase D, level 17).
 
 Each claimed task gets its own git worktree branched from main, so two tasks
 can never write to the same files. On success the branch merges back into
@@ -20,11 +20,27 @@ class WorktreeManager:
     def __init__(self, repo_path: str, worktree_base: str = "worktrees"):
         self.repo_path = repo_path
         self.branch_name = lambda task_id: f"task-{task_id}"
+        self.main_branch = self._detect_main_branch()
         # Worktrees live *outside* the main working tree so they don't pollute
         # the agent's file view. Sibling dir: <parent>/worktrees/<branch>.
         import os
         parent = os.path.dirname(os.path.abspath(repo_path))
         self._wt_root = os.path.join(parent, worktree_base)
+
+    def _detect_main_branch(self) -> str:
+        """Detect the repo's main branch name (main/master/trunk).
+
+        Falls back to 'main' when none is found (e.g. empty repo).
+        """
+        for candidate in ("main", "master", "trunk"):
+            proc = subprocess.run(
+                ["git", "-C", self.repo_path, "show-ref", "--verify", "--quiet",
+                 f"refs/heads/{candidate}"],
+                capture_output=True,
+            )
+            if proc.returncode == 0:
+                return candidate
+        return "main"
 
     def _git(self, *args) -> str:
         """Run a git command in repo_path, return combined stdout+stderr."""
@@ -52,7 +68,7 @@ class WorktreeManager:
         """
         branch = self.branch_name(task_id)
         wt_path = self._wt_path(task_id)
-        self._git("branch", branch, "main")
+        self._git("branch", branch, self.main_branch)
         self._git("worktree", "add", wt_path, branch)
         return wt_path
 
@@ -71,7 +87,7 @@ class WorktreeManager:
 
         if merge_back:
             try:
-                self._git("checkout", "main")
+                self._git("checkout", self.main_branch)
                 self._git("merge", "--no-ff", branch, "-m", f"Merge {branch}")
             except subprocess.CalledProcessError as exc:
                 # Preserve crime scene: keep worktree + branch, abort the

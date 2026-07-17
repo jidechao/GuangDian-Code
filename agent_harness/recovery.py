@@ -11,7 +11,11 @@ import time
 
 from anthropic import APIConnectionError, APIStatusError
 
-from .tools import get_handler
+from .tools import get_handler, validate_tool_input
+
+# Anthropic SDK rejects non-streaming requests when max_tokens exceeds this
+# threshold (~21333 = 128000 * 10min/60min). Use streaming above it.
+_STREAMING_TOKEN_THRESHOLD = 21000
 
 
 class ToolExecutionError(Exception):
@@ -42,6 +46,11 @@ def execute_tool_with_recovery(tool_name, input_params, ctx, max_retries=2):
     is non-retryable.
     """
     handler = get_handler(tool_name)
+
+    err = validate_tool_input(tool_name, input_params)
+    if err:
+        raise ToolExecutionError(tool_name, err, "invalid_input", retryable=False)
+
     timeout_retries = 0
     unknown_retries = 0
 
@@ -64,24 +73,37 @@ def execute_tool_with_recovery(tool_name, input_params, ctx, max_retries=2):
             raise ToolExecutionError(tool_name, str(exc), "unknown", retryable=True)
 
 
+def _needs_streaming(**kwargs) -> bool:
+    """Check if max_tokens exceeds the non-streaming threshold."""
+    return kwargs.get("max_tokens", 0) > _STREAMING_TOKEN_THRESHOLD
+
+
+def _noop_callback(event):
+    """No-op stream callback for non-streaming callers."""
+    pass
+
+
 def call_model_with_fallback(ctx, on_event=None, **kwargs):
     """Call the primary model, switch to fallback_model on API failure.
 
-    When on_event is provided, uses streaming API and invokes on_event for
-    each stream event. Returns the final Message in both modes.
+    When on_event is provided or max_tokens exceeds the streaming threshold,
+    uses the streaming API (messages.stream + get_final_message). Otherwise
+    uses the simpler non-streaming create().
 
     Catches APIConnectionError and APIStatusError. If a fallback model is
     configured on ctx, retries with it; otherwise re-raises.
     """
+    use_stream = on_event is not None or _needs_streaming(**kwargs)
+    callback = on_event or _noop_callback
     try:
-        if on_event:
-            return _stream_and_collect(ctx.client, ctx.model, on_event, **kwargs)
+        if use_stream:
+            return _stream_and_collect(ctx.client, ctx.model, callback, **kwargs)
         return ctx.client.messages.create(model=ctx.model, **kwargs)
     except (APIConnectionError, APIStatusError):
         fallback = getattr(ctx, "fallback_model", "")
         if fallback:
-            if on_event:
-                return _stream_and_collect(ctx.client, fallback, on_event, **kwargs)
+            if use_stream:
+                return _stream_and_collect(ctx.client, fallback, callback, **kwargs)
             return ctx.client.messages.create(model=fallback, **kwargs)
         raise
 

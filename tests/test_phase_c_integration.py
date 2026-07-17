@@ -71,6 +71,25 @@ def _tool_result_messages(call_kwargs):
 # 1. Notification injection point
 # --------------------------------------------------------------------------- #
 
+
+def _mock_stream_cm(resp):
+    """Create a MagicMock that simulates messages.stream() context manager."""
+    stream_obj = MagicMock()
+    stream_obj.__iter__ = MagicMock(return_value=iter([]))
+    stream_obj.get_final_message = MagicMock(return_value=resp)
+    cm = MagicMock()
+    cm.__enter__ = MagicMock(return_value=stream_obj)
+    cm.__exit__ = MagicMock(return_value=False)
+    return cm
+
+
+def _setup_stream_mock(client, responses):
+    """Set up messages.stream to return responses in sequence."""
+    if isinstance(responses, list):
+        client.messages.stream.side_effect = [_mock_stream_cm(r) for r in responses]
+    else:
+        client.messages.stream.return_value = _mock_stream_cm(responses)
+
 def test_notification_injected_between_compact_and_model_call(tmp_path):
     """drain_notifications output appears in the messages sent to
     call_model_with_fallback, positioned after auto_compact."""
@@ -81,14 +100,14 @@ def test_notification_injected_between_compact_and_model_call(tmp_path):
         ])
     )
     client = MagicMock()
-    client.messages.create.return_value = _resp([_text("Acknowledged.")])
+    _setup_stream_mock(client, _resp([_text("Acknowledged.")]))
     ctx = _ctx(tmp_path)
     ctx.client = client
     ctx.bg_manager = bg_mgr
 
     run_turn(ctx, [{"role": "user", "content": "check background"}])
 
-    call_messages = client.messages.create.call_args.kwargs["messages"]
+    call_messages = client.messages.stream.call_args.kwargs["messages"]
     bg_msgs = [
         m for m in call_messages
         if m.get("role") == "user" and isinstance(m.get("content"), str)
@@ -108,14 +127,14 @@ def test_no_notification_when_queue_empty(tmp_path):
         drain_notifications=MagicMock(return_value=[])
     )
     client = MagicMock()
-    client.messages.create.return_value = _resp([_text("ok")])
+    _setup_stream_mock(client, _resp([_text("ok")]))
     ctx = _ctx(tmp_path)
     ctx.client = client
     ctx.bg_manager = bg_mgr
 
     run_turn(ctx, [{"role": "user", "content": "hi"}])
 
-    call_messages = client.messages.create.call_args.kwargs["messages"]
+    call_messages = client.messages.stream.call_args.kwargs["messages"]
     # Only the original user prompt should be present
     user_msgs = [
         m for m in call_messages
@@ -137,9 +156,9 @@ def test_fallback_model_invoked_on_primary_failure(tmp_path):
     resp = _resp([_text("Recovered via fallback.")])
     _req = httpx.Request("POST", "https://test")
     client = MagicMock()
-    client.messages.create.side_effect = [
+    client.messages.stream.side_effect = [
         APIConnectionError(message="conn error", request=_req),
-        resp,
+        _mock_stream_cm(resp),
     ]
     ctx = _ctx(tmp_path)
     ctx.client = client
@@ -148,9 +167,9 @@ def test_fallback_model_invoked_on_primary_failure(tmp_path):
 
     run_turn(ctx, [{"role": "user", "content": "hi"}])
 
-    assert client.messages.create.call_count == 2
-    assert client.messages.create.call_args_list[0].kwargs["model"] == "MiniMax-M3"
-    assert client.messages.create.call_args_list[1].kwargs["model"] == "MiniMax-M2.7"
+    assert client.messages.stream.call_count == 2
+    assert client.messages.stream.call_args_list[0].kwargs["model"] == "MiniMax-M3"
+    assert client.messages.stream.call_args_list[1].kwargs["model"] == "MiniMax-M2.7"
     _reset_hooks()
 
 
@@ -159,7 +178,7 @@ def test_primary_success_no_fallback(tmp_path):
     _reset_hooks()
     resp = _resp([_text("Primary is fine.")])
     client = MagicMock()
-    client.messages.create.return_value = resp
+    _setup_stream_mock(client, resp)
     ctx = _ctx(tmp_path)
     ctx.client = client
     ctx.model = "MiniMax-M3"
@@ -167,8 +186,8 @@ def test_primary_success_no_fallback(tmp_path):
 
     run_turn(ctx, [{"role": "user", "content": "hi"}])
 
-    assert client.messages.create.call_count == 1
-    assert client.messages.create.call_args.kwargs["model"] == "MiniMax-M3"
+    assert client.messages.stream.call_count == 1
+    assert client.messages.stream.call_args.kwargs["model"] == "MiniMax-M3"
     _reset_hooks()
 
 
@@ -190,7 +209,7 @@ def test_recovery_retries_timeout_then_returns_error(mock_get, mock_sleep, tmp_p
     resp1 = _resp([_tool_use("read_file", {"path": "f.txt"})], stop_reason="tool_use")
     resp2 = _resp([_text("Got the timeout error.")])
     client = MagicMock()
-    client.messages.create.side_effect = [resp1, resp2]
+    _setup_stream_mock(client, [resp1, resp2])
     ctx = _ctx(tmp_path)
     ctx.client = client
 
@@ -203,7 +222,7 @@ def test_recovery_retries_timeout_then_returns_error(mock_get, mock_sleep, tmp_p
     assert mock_sleep.call_count == 2  # 2**0 + 2**1 backoff sleeps
 
     # The error result must appear in the second model call's messages
-    tr_msgs = _tool_result_messages(client.messages.create.call_args_list[1].kwargs)
+    tr_msgs = _tool_result_messages(client.messages.stream.call_args_list[1].kwargs)
     assert tr_msgs, "Expected a tool_result message after the timeout"
     result_block = tr_msgs[-1]["content"][0]
     assert result_block.get("is_error") is True
@@ -221,7 +240,7 @@ def test_recovery_invalid_input_no_retry(mock_get, mock_sleep, tmp_path):
     resp1 = _resp([_tool_use("read_file", {"path": "x"})], stop_reason="tool_use")
     resp2 = _resp([_text("File does not exist.")])
     client = MagicMock()
-    client.messages.create.side_effect = [resp1, resp2]
+    _setup_stream_mock(client, [resp1, resp2])
     ctx = _ctx(tmp_path)
     ctx.client = client
 
@@ -230,7 +249,7 @@ def test_recovery_invalid_input_no_retry(mock_get, mock_sleep, tmp_path):
     assert mock_get.return_value.call_count == 1  # no retry
     assert mock_sleep.call_count == 0
 
-    tr_msgs = _tool_result_messages(client.messages.create.call_args_list[1].kwargs)
+    tr_msgs = _tool_result_messages(client.messages.stream.call_args_list[1].kwargs)
     result_block = tr_msgs[-1]["content"][0]
     assert result_block.get("is_error") is True
     _reset_hooks()
@@ -254,7 +273,7 @@ def test_task_graph_persists_across_turns(tmp_path):
     )
     resp2 = _resp([_text("Task created.")])
     client1 = MagicMock()
-    client1.messages.create.side_effect = [resp1, resp2]
+    _setup_stream_mock(client1, [resp1, resp2])
     ctx.client = client1
 
     run_turn(ctx, [{"role": "user", "content": "create a task"}])
@@ -266,12 +285,12 @@ def test_task_graph_persists_across_turns(tmp_path):
     resp3 = _resp([_tool_use("get_tasks", {})], stop_reason="tool_use")
     resp4 = _resp([_text("Found the task.")])
     client2 = MagicMock()
-    client2.messages.create.side_effect = [resp3, resp4]
+    _setup_stream_mock(client2, [resp3, resp4])
     ctx.client = client2
 
     run_turn(ctx, [{"role": "user", "content": "show tasks"}])
 
-    tr_msgs = _tool_result_messages(client2.messages.create.call_args_list[1].kwargs)
+    tr_msgs = _tool_result_messages(client2.messages.stream.call_args_list[1].kwargs)
     assert tr_msgs, "Expected a get_tasks result in the message history"
     result_content = tr_msgs[-1]["content"][0]["content"]
     assert "integration smoke task" in result_content
@@ -292,12 +311,12 @@ def test_task_graph_complete_across_turns(tmp_path):
     )
     resp2 = _resp([_text("Created.")])
     client1 = MagicMock()
-    client1.messages.create.side_effect = [resp1, resp2]
+    _setup_stream_mock(client1, [resp1, resp2])
     ctx.client = client1
     run_turn(ctx, [{"role": "user", "content": "create a task"}])
 
     # Extract the task_id from the create_task result
-    create_result_msgs = _tool_result_messages(client1.messages.create.call_args_list[1].kwargs)
+    create_result_msgs = _tool_result_messages(client1.messages.stream.call_args_list[1].kwargs)
     create_content = create_result_msgs[-1]["content"][0]["content"]
     m = re.search(r"(task_[0-9a-f]+)", create_content)
     assert m, f"no task_id in create result: {create_content}"
@@ -310,11 +329,11 @@ def test_task_graph_complete_across_turns(tmp_path):
     )
     resp4 = _resp([_text("Completed.")])
     client2 = MagicMock()
-    client2.messages.create.side_effect = [resp3, resp4]
+    _setup_stream_mock(client2, [resp3, resp4])
     ctx.client = client2
     run_turn(ctx, [{"role": "user", "content": "complete the task"}])
 
-    complete_result_msgs = _tool_result_messages(client2.messages.create.call_args_list[1].kwargs)
+    complete_result_msgs = _tool_result_messages(client2.messages.stream.call_args_list[1].kwargs)
     complete_content = complete_result_msgs[-1]["content"][0]["content"]
     assert "completed" in complete_content.lower()
 

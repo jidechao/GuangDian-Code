@@ -1,4 +1,4 @@
-﻿"""Background task manager: async execution with notification injection.
+"""Background task manager: async execution with notification injection.
 
 Slow operations (compilation, batch processing) run on daemon threads so the
 main agent loop never blocks. When a background task finishes, its result (or

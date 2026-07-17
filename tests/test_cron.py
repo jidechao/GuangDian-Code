@@ -408,3 +408,20 @@ def test_list_jobs_shows_last_run(tmp_path):
     listing = sched.list_jobs()
     assert "last_run=" in listing
     assert "completed" in listing
+
+
+# === BUG-1 regression: _all_messages accumulates for SessionEnd ===
+
+def test_scheduler_loop_accumulates_all_messages(tmp_path):
+    """scheduler_loop should accumulate messages so cron-mode SessionEnd
+    does not crash on a missing attribute (BUG-1)."""
+    sched = _make_scheduler(tmp_path)
+    sched.add_job("0 9 * * *", "Daily backup")
+    def mock_run_turn(ctx, messages):
+        messages.append({"role": "assistant", "content": "done"})
+    ctx = SimpleNamespace(current_query="")
+    sched.scheduler_loop(run_turn_fn=mock_run_turn, ctx=ctx, check_interval=0, max_cycles=1)
+    assert hasattr(sched, "_all_messages")
+    assert len(sched._all_messages) >= 2
+    assert sched._all_messages[0]["content"] == "Daily backup"
+    assert sched._all_messages[1]["content"] == "done"

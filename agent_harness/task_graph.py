@@ -1,4 +1,4 @@
-﻿"""Task Graph: persistent cross-session task dependency graph (SQLite).
+"""Task Graph: persistent cross-session task dependency graph (SQLite).
 
 Coexists with TodoManager -- TodoManager tracks the session, Task Graph
 tracks the workspace across sessions/restarts. Storage is

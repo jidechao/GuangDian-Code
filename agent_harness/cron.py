@@ -51,6 +51,9 @@ class CronScheduler:
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.execute(_SCHEMA)
         self._conn.commit()
+        # Accumulate messages from every scheduler_loop run,
+        # so SessionEnd memory extraction has the full transcript.
+        self._all_messages: list = []
 
     # -- Job management --------------------------------------------------
 
@@ -231,6 +234,7 @@ class CronScheduler:
                     ctx.current_query = job["task_description"]
                     try:
                         run_turn_fn(ctx, messages)
+                        self._all_messages.extend(messages)
                     except Exception:
                         self.mark_run(job["job_id"], status="failed")
                         continue

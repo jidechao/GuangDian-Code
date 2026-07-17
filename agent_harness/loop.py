@@ -5,26 +5,24 @@ exist or what permission rules apply -- those arrive in later tickets.
 """
 
 import json
-import re
-import threading
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+from anthropic import RateLimitError
 
 from .hooks import trigger_hooks
 from .team_message import _format_team_message
 from .recovery import ToolExecutionError, call_model_with_fallback, execute_tool_with_recovery
 from .prompt import assemble_system_prompt_cached
-from .tools import get_schemas, is_readonly
+from .tools import is_readonly
+from ._loop_utils import track_dedup, has_tool_use_intent, _DEDUP_HINT, _TOOL_INTENT_NUDGE, _INTENT_MAX_RETRIES
 
 from .compression import auto_compact, truncate_tool_result
 
 MAX_TOKENS = 32768
-_DEDUP_HINT = "\n\n[提示] 相同参数已连续调用 3 次以上，请尝试换思路或调整参数。"
-_TOOL_INTENT_NUDGE = (
-    "You mentioned calling a tool but did not emit a tool_use block. "
-    "Please call the tool properly using the tools API."
-)
-_INTENT_MAX_RETRIES = 2
+
+_DIM = "\033[2m"
+_RESET = "\033[0m"
 
 
 def _format_background_notification(note: dict) -> str:
@@ -56,47 +54,29 @@ def _inject_inbox(ctx, messages):
         messages.append({"role": "user", "content": team_text})
 
 
-_DEDUP_LOCK = threading.Lock()
-
-
 def _print_text(content):
     for block in content:
         if getattr(block, "type", None) == "text":
             _safe_print(block.text)
 
 
-def _safe_print(text: str):
+def _safe_print(text: str, style: str = ""):
     """Print text tolerating encodings (e.g. Windows GBK) that can't represent
     all of the model's output (emojis, rare CJK). Falls back to replacement."""
     enc = getattr(sys.stdout, "encoding", "") or ""
     try:
-        print(text)
+        print(f"{style}{text}{_RESET}" if style else text)
     except UnicodeEncodeError:
         print(text.encode(enc or "utf-8", "replace").decode(enc or "utf-8", "replace"))
 
 
-def _safe_print_inline(text: str):
+def _safe_print_inline(text: str, style: str = ""):
     """Print without newline (for streaming), tolerating encoding issues."""
     try:
-        print(text, end="", flush=True)
+        print(f"{style}{text}{_RESET}" if style else text, end="", flush=True)
     except UnicodeEncodeError:
         enc = getattr(sys.stdout, "encoding", "") or "utf-8"
         print(text.encode(enc, "replace").decode(enc, "replace"), end="", flush=True)
-
-
-def _track_dedup(block, ctx) -> bool:
-    """Track call signatures in ctx.recent_calls (last 3). Returns True when
-    the same signature appears 3+ times -- the model is stuck in a loop."""
-    with _DEDUP_LOCK:
-        recent_calls = getattr(ctx, "recent_calls", None)
-        if recent_calls is None:
-            recent_calls = []
-            ctx.recent_calls = recent_calls
-        signature = (block.name, json.dumps(block.input, sort_keys=True))
-        recent_calls.append(signature)
-        if len(recent_calls) > 3:
-            recent_calls.pop(0)
-        return recent_calls.count(signature) >= 3
 
 
 def _execute_tool(block, ctx):
@@ -106,7 +86,7 @@ def _execute_tool(block, ctx):
     loop control flow).
     """
     result = _execute_tool_raw(block, ctx)
-    if _track_dedup(block, ctx):
+    if track_dedup(block, ctx):
         result["content"] += _DEDUP_HINT
     return result
 
@@ -149,24 +129,17 @@ def _dispatch_tools(tool_blocks, ctx):
     return results_map
 
 
-def _has_tool_use_intent(content) -> bool:
-    """Detect residual tool-use intent in text blocks.
-
-    Models sometimes say '调用 read_file' in text but don't emit a tool_use
-    block. When stop_reason says end_turn but this intent lingers, the loop
-    should continue rather than exit.
-    """
-    tool_names = [s["name"] for s in get_schemas()]
-    if not tool_names:
-        return False
-    pattern = re.compile(
-        r"(?:调用|使用|执行|call|use|invoke)\s*(?:" + "|".join(map(re.escape, tool_names)) + r")",
-        re.IGNORECASE,
-    )
-    for block in content:
-        if getattr(block, "type", None) == "text" and pattern.search(block.text):
-            return True
-    return False
+def _format_tool_params(json_buf: str) -> str:
+    """Format accumulated tool input JSON as key=val pairs (single line)."""
+    if not json_buf.strip():
+        return ""
+    try:
+        parsed = json.loads(json_buf)
+    except (json.JSONDecodeError, ValueError):
+        return json_buf[:80]
+    pairs = [f"{k}={v!r}" for k, v in parsed.items()]
+    rendered = ", ".join(pairs)
+    return rendered[:80] + ("…" if len(rendered) > 80 else "")
 
 
 def _make_stream_handler():
@@ -192,7 +165,7 @@ def _make_stream_handler():
                 tool_name = getattr(block, "name", "")
                 json_buf = ""
             elif block_type == "thinking":
-                print("\n[思考] ", end="", flush=True)
+                _safe_print_inline("\n" + _DIM + "» ")
 
         elif etype == "content_block_delta":
             delta = getattr(event, "delta", None)
@@ -208,16 +181,13 @@ def _make_stream_handler():
 
         elif etype == "content_block_stop":
             if block_type == "tool_use":
-                print()
-                _safe_print(f"调用工具: {tool_name}")
-                if json_buf:
-                    try:
-                        parsed = json.loads(json_buf)
-                        _safe_print(f"  参数: {json.dumps(parsed, ensure_ascii=False)}")
-                    except (json.JSONDecodeError, ValueError):
-                        _safe_print(f"  参数: {json_buf}")
+                params = _format_tool_params(json_buf)
+                _safe_print_inline("\n" + _DIM + f"→ {tool_name}")
+                if params:
+                    _safe_print_inline(f"({params})")
+                _safe_print_inline(_RESET + "\n")
             elif block_type == "thinking":
-                print()
+                _safe_print_inline(_RESET + "\n")
             block_type = None
             tool_name = None
             json_buf = ""
@@ -230,6 +200,7 @@ def run_turn(ctx, messages, stream=False):
     until the model signals end_turn."""
     on_event = _make_stream_handler() if stream else None
     trigger_hooks("UserPromptSubmit", messages=messages, session_context=ctx)
+    from .tools import get_schemas
     tools = get_schemas()
     rounds = 0
 
@@ -247,21 +218,26 @@ def run_turn(ctx, messages, stream=False):
                     "content": "\n\n".join(_format_background_notification(n) for n in notes),
                 })
         _inject_inbox(ctx, messages)
-        resp = call_model_with_fallback(
-            ctx,
-            on_event=on_event,
-            max_tokens=MAX_TOKENS,
-            system=assemble_system_prompt_cached(ctx),
-            messages=messages,
-            tools=tools,
-        )
+        try:
+            resp = call_model_with_fallback(
+                ctx,
+                on_event=on_event,
+                max_tokens=MAX_TOKENS,
+                system=assemble_system_prompt_cached(ctx),
+                messages=messages,
+                tools=tools,
+            )
+        except RateLimitError:
+            _safe_print("\n[限流] API 速率限制已达到，本轮对话结束。请稍后重试。")
+            trigger_hooks("Stop", rounds=rounds, session_context=ctx)
+            return rounds
 
         messages.append({"role": "assistant", "content": resp.content})
         if not on_event:
             _print_text(resp.content)
 
         if resp.stop_reason == "end_turn":
-            if intent_retries < _INTENT_MAX_RETRIES and _has_tool_use_intent(resp.content):
+            if intent_retries < _INTENT_MAX_RETRIES and has_tool_use_intent(resp.content):
                 intent_retries += 1
                 messages.append({"role": "user", "content": _TOOL_INTENT_NUDGE})
                 continue
@@ -285,8 +261,7 @@ def run_turn(ctx, messages, stream=False):
             r["content"] = truncate_tool_result(r["content"])
         if on_event:
             for b, r in zip(tool_blocks, results):
-                status = "[error]" if r.get("is_error") else "[ok]"
+                mark = "✗" if r.get("is_error") else "✓"
                 preview = r["content"][:120]
-                _safe_print(f"  {status} {b.name}: {preview}")
-            print()
+                _safe_print(f"{mark} {b.name}: {preview}", style=_DIM)
         messages.append({"role": "user", "content": results})

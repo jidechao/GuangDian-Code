@@ -49,7 +49,8 @@ def test_stream_handler_prints_thinking(capsys):
     handler(_ns(type="content_block_stop"))
     captured = capsys.readouterr()
     assert "reasoning" in captured.out
-    assert "[思考]" in captured.out
+    assert "[2m" in captured.out
+    assert "»" in captured.out
 
 
 def test_stream_handler_resets_state_between_blocks(capsys):
@@ -98,11 +99,52 @@ def _isolate():
 
 
 def test_run_turn_non_stream_uses_create(tmp_path):
-    """Default (stream=False) path still uses messages.create, unchanged."""
+    """Default (stream=False) path uses streaming internally when max_tokens
+    exceeds the non-streaming threshold (MAX_TOKENS=32768 > 21000).
+    The mock must set up messages.stream context manager."""
     ctx = _ctx(tmp_path)
-    ctx.client.messages.create.return_value = _ns(
-        content=[_ns(type="text", text="hello")], stop_reason="end_turn",
-    )
+    final_msg = _ns(content=[_ns(type="text", text="hello")], stop_reason="end_turn")
+    stream_obj = MagicMock()
+    stream_obj.__iter__ = MagicMock(return_value=iter([]))
+    stream_obj.get_final_message = MagicMock(return_value=final_msg)
+    stream_cm = MagicMock()
+    stream_cm.__enter__ = MagicMock(return_value=stream_obj)
+    stream_cm.__exit__ = MagicMock(return_value=False)
+    ctx.client.messages.stream.return_value = stream_cm
     run_turn(ctx, [{"role": "user", "content": "hi"}])
-    assert ctx.client.messages.create.call_count == 1
-    assert not hasattr(ctx.client.messages, "stream") or ctx.client.messages.stream.call_count == 0
+    assert ctx.client.messages.stream.call_count == 1
+
+
+# -- visual layering: dim styling for auxiliary content -----------------------
+
+def test_stream_handler_thinking_uses_dim(capsys):
+    """Thinking output should be wrapped in ANSI dim (auxiliary, not main)."""
+    handler = _make_stream_handler()
+    handler(_ns(type="content_block_start", content_block=_ns(type="thinking")))
+    handler(_ns(type="content_block_delta", delta=_ns(type="thinking_delta", thinking="let me think")))
+    handler(_ns(type="content_block_stop"))
+    captured = capsys.readouterr()
+    assert "\x1b[2m" in captured.out   # DIM on
+    assert "\x1b[0m" in captured.out    # RESET at end
+
+
+def test_stream_handler_tool_use_uses_dim_and_arrow(capsys):
+    """Tool-use output should be dim + single-line with arrow prefix."""
+    handler = _make_stream_handler()
+    handler(_ns(type="content_block_start", content_block=_ns(type="tool_use", name="grep")))
+    handler(_ns(type="content_block_delta", delta=_ns(type="input_json_delta", partial_json='{"pattern":"foo"}')))
+    handler(_ns(type="content_block_stop"))
+    captured = capsys.readouterr()
+    assert "\x1b[2m" in captured.out
+    assert "→ grep" in captured.out  # arrow + tool name on one line
+
+
+def test_stream_handler_text_is_not_dim(capsys):
+    """Main text output should NOT be dimmed (it is the primary content)."""
+    handler = _make_stream_handler()
+    handler(_ns(type="content_block_start", content_block=_ns(type="text")))
+    handler(_ns(type="content_block_delta", delta=_ns(type="text_delta", text="main answer")))
+    handler(_ns(type="content_block_stop"))
+    captured = capsys.readouterr()
+    assert "main answer" in captured.out
+    assert "\x1b[2m" not in captured.out.split("main answer")[0]

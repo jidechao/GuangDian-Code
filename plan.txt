@@ -1,5 +1,353 @@
-阶段 A — 执行核心（关卡 1–4）：循环、工具、权限、Hook。这是“地基”。一旦完成，你将拥有一个功能完整的单 Agent，它可以安全地调用工具。这本身就是一个可交付成果，并且可以运行冒烟测试。
-阶段 B — 上下文智能（关卡 5–9）：待办事项管理器、子 Agent、压缩、记忆、Prompt 组装。一旦基础循环稳定，这些机制可以解决“复杂任务中的 Agent 漂移和上下文溢出”问题。
-阶段 C — 持久化与调度（关卡 10–13）：错误恢复、任务图、后台任务、定时任务。实现跨会话、长时间运行的工作。
-阶段 D — 多 Agent（关卡 14–17）：消息总线、团队 Schema、自主工作器、工作树。实现 Agent 之间的协作。
-阶段 E — 扩展性（关卡 18–20）：技能、MCP 工具池、集成测试。连接外部系统并加固交叉点。
+﻿# Agent Harness 修复计划
+
+> 审核 17 项问题的落地实施方案。批准后逐条执行，每批执行后跑测试验证。
+
+---
+
+## 修改总览
+
+| 批次 | 范围 | 涉及文件数 | 解决问题 |
+|------|------|-----------|---------|
+| A | 编码自动检测 | 1 新增 + 1 改 | #1 #2 #3 #6 #15(部分) |
+| B | Sub-Agent / Team 加固 | 2 改 | #4 #5 #7 #8 #11 |
+| C | 参数校验 | 2 改 | #9 #10 |
+| D | 测试修复 | 2 改 | #13 #14 |
+| E | 清理 | 5 改 | #12 #15 #16 #17 |
+
+---
+
+## 批次 A：编码自动检测
+
+### A1. 新增 `agent_harness/_encoding.py`
+
+提供两个工具函数，供 builtin.py 的四个工具复用：
+
+```python
+def read_text_auto(path: str) -> str:
+    """读取文件，自动检测编码。顺序: utf-8-sig → utf-8 → gbk → latin-1。"""
+    with open(path, "rb") as f:
+        raw = f.read()
+    return decode_bytes_auto(raw)
+
+def decode_bytes_auto(raw: bytes) -> str:
+    """解码 bytes，自动检测编码。"""
+    for enc in ("utf-8-sig", "utf-8", "gbk", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+```
+
+编码探测顺序的设计理由：
+- `utf-8-sig` 在最前：兼顾带 BOM 的 UTF-8 文件（如 PowerShell 生成的）
+- `gbk` 第三：覆盖 Windows 中文环境最常见的非 UTF-8 编码
+- `latin-1` 兜底：单字节编码，永不失败，保证至少能读出来
+- 不用 `chardet` 库：避免新增依赖（AGENTS.md Rule 8）
+
+### A2. 改 `agent_harness/tools/builtin.py`
+
+**read_file**（#1）：
+```python
+# 改前
+with open(full, "r", encoding="utf-8") as f:
+# 改后
+from ._encoding import read_text_auto
+content = read_text_auto(full)
+# max_lines 逻辑改为在解码后的字符串上切分
+```
+
+**edit_file**（#2）：
+```python
+# 读取改前
+with open(full, "r", encoding="utf-8") as f:
+# 读取改后
+content = read_text_auto(full)
+# 写入保持 utf-8（统一输出编码，不沿用原文件的 GBK）
+```
+
+**grep**（#6）：
+```python
+# 改前
+with open(fpath, "r", encoding="utf-8", errors="strict") as f:
+except (UnicodeDecodeError, OSError):
+    continue
+# 改后
+content = read_text_auto(fpath)
+# 直接在 content 上做正则搜索，不再 try/except 编码错误
+# OSError（权限问题等）仍然 continue
+```
+
+**bash**（#3）：
+```python
+# 改前
+proc = subprocess.run(
+    command, shell=True, cwd=cwd, capture_output=True,
+    text=True, encoding="utf-8", errors="replace", timeout=timeout,
+)
+output = proc.stdout + proc.stderr
+# 改后
+proc = subprocess.run(
+    command, shell=True, cwd=cwd, capture_output=True, timeout=timeout,
+)
+raw = (proc.stdout or b"") + (proc.stderr or b"")
+output = decode_bytes_auto(raw)
+```
+
+### A 批测试计划
+
+新增 `tests/test_encoding.py`：
+- `test_read_gbk_file`：创建 GBK 文件，read_file 能读出正确中文
+- `test_read_utf8_bom_file`：创建带 BOM 的 UTF-8 文件，read_file 正常
+- `test_grep_finds_gbk_file`：创建 GBK 文件，grep 能搜到中文匹配
+- `test_bash_gbk_output`：模拟 GBK 输出，bash 工具返回正确中文
+- `test_edit_gbk_file`：创建 GBK 文件，edit_file 能读取并替换
+
+---
+
+## 批次 B：Sub-Agent / Team 加固
+
+### B1. 改 `agent_harness/subagent.py`
+
+**MAX_TOKENS 提升到 16384**（#4）：
+```python
+MAX_TOKENS = 16384  # 不用主循环的 32768：sub-agent 任务更聚焦，16K 足够
+```
+不用 32768 的理由：subagent 是聚焦子任务，主循环可能生成大文件需要 32K，
+但 subagent 的输出是结论文本，16K 是合理上限。如果不够再加。
+
+**模型调用改走 call_model_with_fallback**（#5）：
+```python
+from .recovery import call_model_with_fallback
+# 改前
+resp = sub_ctx.client.messages.create(model=sub_ctx.model, ...)
+# 改后
+resp = call_model_with_fallback(
+    sub_ctx,
+    system=SUB_AGENT_SYSTEM_PROMPT,
+    messages=messages,
+    tools=sub_tools,
+    max_tokens=MAX_TOKENS,
+)
+```
+
+**加 stop_reason=max_tokens 续传**（#7）：
+```python
+# 在 end_turn 检查之后加
+if resp.stop_reason == "max_tokens":
+    messages.append({"role": "user", "content":
+        "Your previous response was truncated. Please continue."})
+    continue
+```
+
+**加去重检测**（#8）：
+从 loop.py 提取 `_track_dedup` 为共享函数（移到 recovery.py 或新建 _loop_utils.py），
+subagent/team 的 `_dispatch_one` 调用它。
+
+**加工具意图检测**（#11）：
+```python
+# 在 end_turn 返回之前
+if _has_tool_use_intent(resp.content):
+    messages.append({"role": "user", "content": _TOOL_INTENT_NUDGE})
+    continue
+```
+
+### B2. 改 `agent_harness/team.py`
+
+team.py 从 subagent.py import `MAX_TOKENS` 和 `MAX_ROUNDS`，
+改 subagent.py 的 MAX_TOKENS 自动生效。其余改动（call_model_with_fallback、
+max_tokens 续传、去重、意图检测）在 `_run_worker_round` 中对称添加。
+
+### B3. 提取共享 loop 工具函数
+
+`_track_dedup` 和 `_has_tool_use_intent` 目前在 loop.py 中是私有函数。
+subagent/team 需要复用，有两种方案：
+
+- **方案 A（推荐）**：在 `recovery.py` 新增 `track_dedup`（公开版），
+  loop.py 保留自己的 `_track_dedup` 薄封装。意图检测 `_has_tool_use_intent`
+  也移到一个共享位置（如 recovery.py 或新建 `agent_harness/_loop_utils.py`）。
+  
+- **方案 B**：直接 import loop.py 的私有函数（`from .loop import _track_dedup`）。
+  简单但不规范（依赖私有 API）。
+
+选方案 A：`_has_tool_use_intent` 和 `track_dedup` 移到 `recovery.py`（已经是
+"工具执行基础设施"模块，语义匹配），loop.py 改为从 recovery.py import。
+
+### B 批测试计划
+
+扩展 `tests/test_subagent.py` 和 `tests/test_team.py`：
+- `test_subagent_max_tokens_continuation`：mock 返回 stop_reason=max_tokens，
+  验证 subagent 续传而非返回空文本
+- `test_subagent_model_fallback`：mock primary model 抛 APIConnectionError，
+  验证 fallback model 被调用
+- `test_subagent_dedup_detection`：mock 连续 3 次相同工具调用，
+  验证 dedup hint 被附加
+- team 的对应测试（结构相同）
+
+---
+
+## 批次 C：参数校验
+
+### C1. 改 `agent_harness/tools/__init__.py`（#9）
+
+新增 `validate_tool_input` 函数，在 `get_handler` 返回前可调用：
+
+```python
+def validate_tool_input(tool_name: str, input_params: dict) -> str | None:
+    """根据 schema 校验工具参数，返回错误字符串或 None（通过）。"""
+    entry = _REGISTRY.get(tool_name)
+    if not entry:
+        return f"Unknown tool: {tool_name}"
+    schema = entry["schema"]
+    props = schema["input_schema"].get("properties", {})
+    required = schema["input_schema"].get("required", [])
+    # 检查必填
+    for req in required:
+        if req not in input_params:
+            return f"Missing required parameter '{req}' for tool '{tool_name}'"
+    # 检查类型
+    type_map = {"string": str, "integer": int, "number": (int, float),
+                "boolean": bool, "array": list, "object": dict}
+    for key, value in input_params.items():
+        if key == "session_context":
+            continue
+        expected = props.get(key, {}).get("type")
+        if expected:
+            py_type = type_map.get(expected)
+            if py_type and not isinstance(value, py_type):
+                return (f"Parameter '{key}' expects {expected}, "
+                        f"got {type(value).__name__}")
+    return None
+```
+
+### C2. 三条 dispatch 路径调用校验
+
+**主循环** — `recovery.py:execute_tool_with_recovery`：
+```python
+handler = get_handler(tool_name)
+# 新增：校验在前
+err = validate_tool_input(tool_name, input_params)
+if err:
+    raise ToolExecutionError(tool_name, err, "invalid_input", retryable=False)
+```
+
+**Sub-Agent** — `subagent.py:_dispatch_one`：
+```python
+err = validate_tool_input(block.name, block.input)
+if err:
+    return {"type": "tool_result", ..., "content": f"Error: {err}", "is_error": True}
+```
+
+**Team Member** — `team.py:_dispatch_one`：同上。
+
+### C3. MCP 工具参数校验（#10）
+
+`mcp_pool.py:_make_handler` 的 handler 闭包中加入校验：
+```python
+def handler(**kwargs):
+    session_context = kwargs.pop("session_context", None)
+    err = validate_tool_input(namespaced_name, kwargs)
+    if err:
+        return f"Error: {err}"
+    result = self._submit(client.call_tool(tool_name, kwargs))
+    return _format_tool_result(result)
+```
+
+### C 批测试计划
+
+新增 `tests/test_validation.py`：
+- `test_missing_required_param`：调用 read_file 不传 path，返回友好错误
+- `test_wrong_type_param`：调用 read_file 传 path=123，返回类型错误提示
+- `test_unknown_tool`：调用不存在的工具名
+- `test_valid_params_pass_through`：正常参数不被拦截
+- `test_mcp_param_validation`：注册 mock MCP 工具，传错误参数
+
+---
+
+## 批次 D：测试修复
+
+### D1. 修 `tests/test_prompt.py:149`（#13）
+
+```python
+# 改前
+def test_skill_manifest_section_registered():
+    names = [s.name for s in SECTIONS]
+    assert "skill_manifest" in names
+
+# 改后
+def test_skill_manifest_section_registered():
+    import agent_harness.skill_manifest  # 显式触发注册副作用
+    names = [s.name for s in SECTIONS]
+    assert "skill_manifest" in names
+```
+
+### D2. 排查全量测试超时（#14）
+
+逐个集成测试文件运行，找出阻塞的测试：
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests/test_phase_b_integration.py -q
+.\.venv\Scripts\python.exe -m pytest tests/test_phase_c_integration.py -q
+.\.venv\Scripts\python.exe -m pytest tests/test_phase_d_integration.py -q
+.\.venv\Scripts\python.exe -m pytest tests/test_phase_e_integration.py -q
+```
+定位后修复（可能是 mock socket 连接挂起、或缺少 mock timeout）。
+
+---
+
+## 批次 E：清理
+
+### E1. Sub-Agent / Team 流式输出（#12）
+
+**暂缓。** subagent/team 是后台执行，用户不直接看输出。流式化的收益低、
+复杂度高（需要 on_event 回调穿透到 daemon 线程）。标记为"未来改进"。
+
+### E2. BOM 清理（#15）
+
+用 Python 脚本去除 4 个文件的 BOM：
+```python
+# tools/__init__.py, background.py, task_graph.py, worktree.py
+with open(path, "rb") as f:
+    data = f.read()
+if data[:3] == b'\xef\xbb\xbf':
+    with open(path, "wb") as f:
+        f.write(data[3:])
+```
+
+### E3. prompt cache 验证（#16）
+
+**暂缓。** 需要真实 API 调用验证，属于 slow 测试范畴。
+添加一个 slow 测试检查响应中的 `cache_creation_input_tokens` / `cache_read_input_tokens`。
+
+### E4. 工具描述补充反向引导（#17）
+
+在 builtin.py 各工具的 docstring 中补充"何时不用"：
+- `bash`: 加 "Do not use for getting current time (use the system prompt's timestamp) or fetching web content (use MCP tools)."
+- `grep`: 加 "Do not use if you already know the exact file path (use read_file instead)."
+- `glob`: 加 "Do not use to search file contents (use grep instead)."
+
+---
+
+## 执行顺序
+
+```
+批次 A（编码） → 批次 C（校验） → 批次 B（subagent/team 加固） → 批次 D（测试） → 批次 E（清理）
+```
+
+理由：
+- A 先做：编码 bug 是用户最痛的问题，且改动独立
+- C 第二：参数校验是共享基础设施，B 批的 subagent 加固会依赖它
+- B 第三：改动量最大，需要 A 和 C 的基础
+- D 第四：测试修复，验证前三批的改动
+- E 最后：清理和非紧急改进
+
+每批完成后运行 `.\.venv\Scripts\python.exe -m pytest tests/ -q`（排除 slow），
+确认无回归后再进入下一批。
+
+---
+
+## 假设与默认值
+
+- MAX_TOKENS for subagent/team 设为 16384（主循环 32768 的一半），平衡输出能力和成本
+- 文件写入统一用 UTF-8 编码（不回写 GBK）：统一输出编码避免二次编码问题
+- 编码探测不引入 chardet 依赖：4 种编码顺序探测已覆盖 >99% 的实际场景
+- 流式输出和 prompt cache 验证标记为暂缓：收益/复杂度比不划算

@@ -22,9 +22,13 @@ from datetime import datetime, timezone
 from .compression import truncate_tool_result
 from .config import SessionContext
 from .permissions import check_permission
+from .recovery import call_model_with_fallback
+from anthropic import RateLimitError
 from .subagent import MAX_ROUNDS, MAX_TOKENS
 from .team_message import _format_team_message
 from .tools import get_handler, get_schemas, tool
+from .tools import validate_tool_input
+from ._loop_utils import track_dedup, has_tool_use_intent, _DEDUP_HINT, _TOOL_INTENT_NUDGE, _INTENT_MAX_RETRIES
 from .worktree import WorktreeManager
 
 # Tools excluded from Team Member: no nesting of agents.
@@ -32,9 +36,9 @@ EXCLUDED_TOOLS = {"spawn_subagent", "add_teammate"}
 
 TEAM_MEMBER_SYSTEM_PROMPT = """\
 You are a team member working on claimed tasks in an isolated git worktree.\
- Process any team messages first, then work through the task using the\
- available tools. When the task is done, summarize what you accomplished.\
- You cannot spawn sub-agents or create new team members."""
+Process any team messages first, then work through the task using the\
+available tools. When the task is done, summarize what you accomplished.\
+You cannot spawn sub-agents or create new team members."""
 
 _ROUNDS_EXCEEDED = (
     f"Worker reached the maximum of {MAX_ROUNDS} rounds without completing. "
@@ -64,12 +68,24 @@ def _dispatch_one(block, ctx) -> dict:
     perm = check_permission(block.name, block.input, ctx)
     if perm and perm.get("block"):
         return {"type": "tool_result", "tool_use_id": block.id, "content": perm.get("reason", "blocked")}
+
+    err = validate_tool_input(block.name, block.input)
+    if err:
+        return {"type": "tool_result", "tool_use_id": block.id, "content": f"Error: {err}", "is_error": True}
+
     handler = get_handler(block.name)
     try:
         result = handler(**block.input, session_context=ctx)
-        return {"type": "tool_result", "tool_use_id": block.id, "content": str(result)}
+        content = str(result)
+        is_error = False
     except Exception as exc:
-        return {"type": "tool_result", "tool_use_id": block.id, "content": f"Error: {exc}", "is_error": True}
+        content = f"Error: {exc}"
+        is_error = True
+
+    if track_dedup(block, ctx):
+        content += _DEDUP_HINT
+
+    return {"type": "tool_result", "tool_use_id": block.id, "content": content, **({"is_error": True} if is_error else {})}
 
 
 def _run_worker_round(ctx, messages, user_content) -> str:
@@ -81,19 +97,33 @@ def _run_worker_round(ctx, messages, user_content) -> str:
     """
     tools = get_schemas(exclude=EXCLUDED_TOOLS)
     messages.append({"role": "user", "content": user_content})
+    intent_retries = 0
 
     for _ in range(MAX_ROUNDS):
-        resp = ctx.client.messages.create(
-            model=ctx.model,
-            max_tokens=MAX_TOKENS,
-            system=TEAM_MEMBER_SYSTEM_PROMPT,
-            messages=messages,
-            tools=tools,
-        )
+        try:
+            resp = call_model_with_fallback(
+                ctx,
+                max_tokens=MAX_TOKENS,
+                system=TEAM_MEMBER_SYSTEM_PROMPT,
+                messages=messages,
+                tools=tools,
+            )
+        except RateLimitError:
+            return "[限流] API 速率限制已达到，任务中止。请稍后重试。"
         messages.append({"role": "assistant", "content": resp.content})
 
         if resp.stop_reason == "end_turn":
+            if intent_retries < _INTENT_MAX_RETRIES and has_tool_use_intent(resp.content):
+                intent_retries += 1
+                messages.append({"role": "user", "content": _TOOL_INTENT_NUDGE})
+                continue
             return _extract_text(resp.content)
+
+        if resp.stop_reason == "max_tokens":
+            messages.append({"role": "user", "content":
+                "Your previous response was truncated due to max_tokens limit. "
+                "Please continue from where you left off."})
+            continue
 
         tool_blocks = [b for b in resp.content if getattr(b, "type", None) == "tool_use"]
         if not tool_blocks:
@@ -156,10 +186,10 @@ def _drain_loop(ctx, agent_id) -> None:
     """The AutonomousWorker drain loop (runs in a daemon thread).
 
     while True:
-      1. read_unread(agent_id) -> if messages, process each and loop back
-      2. get_runnable_tasks() -> claim one by one until won or exhausted
-      3. if claimed: worktree + execute + merge/cleanup or mark_failed, loop back
-      4. if not claimed: exit, unregister from team directory
+        1. read_unread(agent_id) -> if messages, process each and loop back
+        2. get_runnable_tasks() -> claim one by one until won or exhausted
+        3. if claimed: worktree + execute + merge/cleanup or mark_failed, loop back
+        4. if not claimed: exit, unregister from team directory
     """
     bus = ctx.message_bus
     task_graph = ctx.task_graph
@@ -224,6 +254,7 @@ def add_teammate(role: str, initial_task: str = "", session_context=None) -> str
         client=session_context.client,
         task_graph=session_context.task_graph,
         message_bus=session_context.message_bus,
+        fallback_model=getattr(session_context, "fallback_model", ""),
         agent_id=agent_id,
     )
 

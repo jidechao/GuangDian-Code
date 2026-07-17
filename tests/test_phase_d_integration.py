@@ -81,6 +81,25 @@ def _isolate_perms():
 # 1. MessageBus injection point (_inject_inbox inside run_turn)
 # --------------------------------------------------------------------------- #
 
+
+def _mock_stream_cm(resp):
+    """Create a MagicMock that simulates messages.stream() context manager."""
+    stream_obj = MagicMock()
+    stream_obj.__iter__ = MagicMock(return_value=iter([]))
+    stream_obj.get_final_message = MagicMock(return_value=resp)
+    cm = MagicMock()
+    cm.__enter__ = MagicMock(return_value=stream_obj)
+    cm.__exit__ = MagicMock(return_value=False)
+    return cm
+
+
+def _setup_stream_mock(client, responses):
+    """Set up messages.stream to return responses in sequence."""
+    if isinstance(responses, list):
+        client.messages.stream.side_effect = [_mock_stream_cm(r) for r in responses]
+    else:
+        client.messages.stream.return_value = _mock_stream_cm(responses)
+
 def test_team_message_injected_into_messages(tmp_path):
     """A team message in the inbox reaches the model's messages list via
     _inject_inbox, formatted with the [Team message from X] prefix."""
@@ -92,11 +111,11 @@ def test_team_message_injected_into_messages(tmp_path):
                     "context": "n/a", "expected_output_format": "text",
                     "deadline_hint": "none"},
     })
-    ctx.client.messages.create.return_value = _resp([_text("Got the message.")])
+    _setup_stream_mock(ctx.client, _resp([_text("Got the message.")]))
 
     run_turn(ctx, [{"role": "user", "content": "check inbox"}])
 
-    sent = ctx.client.messages.create.call_args.kwargs["messages"]
+    sent = ctx.client.messages.stream.call_args.kwargs["messages"]
     team_msgs = [
         m for m in sent
         if isinstance(m.get("content"), str) and "Team message from worker-1" in m["content"]
@@ -121,11 +140,11 @@ def test_team_message_merges_into_bg_notification(tmp_path):
         "msg_id": "m1", "from_agent": "worker-1", "msg_type": "request",
         "payload": {"task_summary": "urgent"},
     })
-    ctx.client.messages.create.return_value = _resp([_text("ok")])
+    _setup_stream_mock(ctx.client, _resp([_text("ok")]))
 
     run_turn(ctx, [{"role": "user", "content": "go"}])
 
-    sent = ctx.client.messages.create.call_args.kwargs["messages"]
+    sent = ctx.client.messages.stream.call_args.kwargs["messages"]
     merged = [
         m for m in sent
         if isinstance(m.get("content"), str)
@@ -140,11 +159,11 @@ def test_no_injection_when_no_message_bus(tmp_path):
     _reset_hooks()
     ctx = _ctx(tmp_path)
     ctx.message_bus = None
-    ctx.client.messages.create.return_value = _resp([_text("ok")])
+    _setup_stream_mock(ctx.client, _resp([_text("ok")]))
 
     run_turn(ctx, [{"role": "user", "content": "hi"}])
 
-    sent = ctx.client.messages.create.call_args.kwargs["messages"]
+    sent = ctx.client.messages.stream.call_args.kwargs["messages"]
     assert _user_str_msgs(sent) == [{"role": "user", "content": "hi"}]
     _reset_hooks()
 
@@ -153,11 +172,11 @@ def test_no_injection_when_inbox_empty(tmp_path):
     """read_unread returns [] -> no team text injected."""
     _reset_hooks()
     ctx = _ctx(tmp_path)
-    ctx.client.messages.create.return_value = _resp([_text("ok")])
+    _setup_stream_mock(ctx.client, _resp([_text("ok")]))
 
     run_turn(ctx, [{"role": "user", "content": "hi"}])
 
-    sent = ctx.client.messages.create.call_args.kwargs["messages"]
+    sent = ctx.client.messages.stream.call_args.kwargs["messages"]
     assert _user_str_msgs(sent) == [{"role": "user", "content": "hi"}]
     _reset_hooks()
 
@@ -263,7 +282,7 @@ def test_lifecycle_claim_worktree_merge_cleanup_exit(tmp_path):
     ctx.message_bus.register_agent("worker-1", "tester")
 
     ctx.task_graph.create_task("simple lifecycle task")
-    ctx.client.messages.create.return_value = _resp([_text("done")])
+    _setup_stream_mock(ctx.client, _resp([_text("done")]))
 
     team_mod._drain_loop(ctx, "worker-1")
 

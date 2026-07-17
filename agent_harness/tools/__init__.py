@@ -1,4 +1,4 @@
-﻿"""@tool decorator + global registry.
+"""@tool decorator + global registry.
 
 From function signature + type hints, auto-generates Anthropic JSON Schema.
 session_context is an injected parameter, never appears in the schema.
@@ -87,3 +87,44 @@ def get_handler(name: str):
 
 def is_readonly(name: str) -> bool:
     return _REGISTRY[name]["readonly"]
+
+
+_TYPE_MAP = {
+    "string": str,
+    "integer": int,
+    "number": (int, float),
+    "boolean": bool,
+    "array": list,
+    "object": dict,
+}
+
+
+def validate_tool_input(tool_name: str, input_params: dict) -> str | None:
+    """Validate tool parameters against the registry schema.
+
+    Returns an error string if invalid, None if valid.
+    Checks: unknown tool, missing required params, type mismatches.
+    """
+    entry = _REGISTRY.get(tool_name)
+    if not entry:
+        return f"Unknown tool: {tool_name}"
+    schema = entry["schema"]
+    props = schema["input_schema"].get("properties", {})
+    required = schema["input_schema"].get("required", [])
+
+    for req in required:
+        if req not in input_params:
+            return f"Missing required parameter '{req}' for tool '{tool_name}'"
+
+    for key, value in input_params.items():
+        if key == "session_context":
+            continue
+        expected = props.get(key, {}).get("type")
+        if expected:
+            py_type = _TYPE_MAP.get(expected)
+            if py_type and not isinstance(value, py_type):
+                return (
+                    f"Parameter '{key}' expects {expected}, "
+                    f"got {type(value).__name__}"
+                )
+    return None

@@ -145,6 +145,7 @@ def test_base_identity_higher_priority_than_safety():
 # -- skill_manifest section (ticket 01) --------------------------------------
 
 def test_skill_manifest_section_registered():
+    import agent_harness.skill_manifest  # registers section via side-effect
     names = [s.name for s in SECTIONS]
     assert "skill_manifest" in names
 
