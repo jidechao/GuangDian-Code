@@ -1,10 +1,72 @@
 # Agent 项目指南
 # Agent Project Guide
 
-This repository implements a production-grade agent harness foundation (Python), built from scratch based on the 20 levels described in the "Agent = Model + Harness" article.
+**GuangDian Code v1.1** — production-grade agent harness foundation (Python),
+built from scratch based on the 20 levels described in the "Agent = 模型 + Harness" article.
 
 Model service: MiniMax-M3 (Anthropic-compatible API), configured in `.env`.
-Runtime: Python 3.11.9 (`.venv`).
+Runtime: Python 3.11.9 (`.venv`). Dependencies: `requirements.txt`.
+
+## Quick Start
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m agent_harness
+```
+
+```powershell
+# tests (416 passed, 7 deselected slow)
+.\.venv\Scripts\python.exe -m pytest tests/ -q
+
+# slow smoke tests (needs real API key + network)
+.\.venv\Scripts\python.exe -m pytest tests/ -v -m slow
+```
+
+## Project Layout
+
+```
+agent_harness/
+  __main__.py        # CLI entry (REPL + cron mode + welcome screen + input box)
+  loop.py            # Agent Loop core (streaming + visual layering: main text / dim thinking & tools)
+  config.py          # .env loading + SessionContext + MCP loading
+  prompt.py          # PromptSection assembler (priority sort + cache_control)
+  compression.py     # 3-layer context compression (truncate/snippet/micro-compact)
+  recovery.py        # model call retry + classified tool error recovery + streaming threshold
+  permissions.py     # 3-layer permission system (blacklist/context-rules/session-memory)
+  hooks.py           # hook registration & trigger (5 events incl. SessionEnd)
+  todo.py            # Todo manager (staleness check + prompt section)
+  background.py      # Background task executor (daemon thread + notification queue)
+  task_graph.py      # TaskGraph (SQLite, atomic claim_task)
+  cron.py            # Cron scheduler (croniter + pre-emptive mark_run)
+  subagent.py        # Sub-Agent isolated execution
+  team.py            # Team Member (drain loop + per-task worktree)
+  team_message.py    # inter-agent structured messaging tool
+  message_bus.py     # Message Bus (JSONL inbox + per-inbox lock)
+  memory.py          # cross-session memory (FTS5 + trigram)
+  worktree.py        # Git Worktree isolation (auto-detects main/master/trunk)
+  skill_manifest.py  # Skill discovery + on-demand load_skill tool
+  mcp_pool.py        # MCP Tool Pool (async bridge + namespaced registration)
+  _encoding.py       # auto-detect file/subprocess encoding (UTF-8/GBK)
+  _loop_utils.py     # shared dedup detection + tool-use intent detection
+  tools/
+    __init__.py      # @tool decorator + _REGISTRY + validate_tool_input
+    builtin.py       # built-in tool implementations
+tests/               # unit + integration + slow smoke tests
+docs/
+  adr/               # 4 architecture decision records
+  agents/            # agent workflow docs
+```
+
+## Key Behaviors
+
+- **CLI visual layering**: model text at full brightness; thinking (`»`), tool calls (`→`), and tool results (`✓`/`✗`) in ANSI dim — main content never crowded out.
+- **Welcome screen**: blue-bordered dual-column box (squirrel logo + tips + MCP/skill stats) on startup. Input box wrapped in blue separator lines with `❯` prompt.
+- **Streaming**: real-time output via `messages.stream()`; auto-switches to streaming when `max_tokens` exceeds SDK non-streaming threshold (~21000).
+- **Worktree auto-detect**: `_detect_main_branch()` probes `main`/`master`/`trunk` instead of hardcoding `main`.
+- **MCP error handling**: server errors returned to model as-is (no silent retry escalation) so the model can adjust strategy.
+- **Encoding resilience**: `_encoding.py` auto-detects UTF-8/GBK for file reads and subprocess output; all `subprocess.run` calls use `encoding="utf-8"`.
 
 ## Agent skills
 
